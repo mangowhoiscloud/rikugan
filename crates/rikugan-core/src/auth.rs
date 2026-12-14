@@ -243,6 +243,12 @@ pub async fn resolve_google_auth(
                 return c.with_secret("api_key", s.into(), &format!("env:{key}"));
             }
         }
+        if file.is_some() {
+            let kr = keyring(c.clone(), env, file, "gemini");
+            if kr.is_valid() {
+                return kr;
+            }
+        }
     }
     if matches!(mode.as_str(), "auto" | "keychain")
         && let Some(k) = read_keychain_secret("google").await

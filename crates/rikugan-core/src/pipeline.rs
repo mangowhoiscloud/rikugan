@@ -731,11 +731,14 @@ impl RikuganPipeline {
             if t.manual.is_some() {
                 return;
             }
+            let eot_fmt = r
+                .eot_to_first_answer_ms
+                .map(|ms| format!("{ms:.1}ms"))
+                .unwrap_or_else(|| "-".to_owned());
             println!(
-                "  ASR {:.1}ms | KO {:.1}ms | EOT → first answer {:?} ms | {}",
+                "  ASR {:.1}ms | KO {:.1}ms | EOT → first answer {eot_fmt} | {}",
                 r.asr_decode_ms,
                 r.translate_ttft_ms.unwrap_or_default(),
-                r.eot_to_first_answer_ms,
                 r.answer_backend
             );
             self.recent_turns.push(format!("{}: {q}", t.speaker));

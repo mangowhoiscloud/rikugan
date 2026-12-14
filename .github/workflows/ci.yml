@@ -44,7 +44,7 @@ jobs:
       - run: test -f Cargo.lock || cargo generate-lockfile
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          command: check advisories bans sources
+          command: check advisories bans licenses sources
       - uses: taiki-e/install-action@cargo-audit
       - run: cargo audit
 
