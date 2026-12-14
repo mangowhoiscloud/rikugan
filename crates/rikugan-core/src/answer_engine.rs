@@ -31,8 +31,15 @@ pub fn is_speculative_candidate(s: &str) -> bool {
 }
 
 /// Checks whether the current interviewer utterance matches the previous turn's
-/// predicted `next_q` with >=65% lexical overlap (enabling 0ms `NEXT Q -> A` cache hit).
+/// predicted `next_q` with >=65% lexical overlap (rejecting polarity/pivot cues).
 pub fn match_predicted_next_q(prev_next_q: &str, current_q: &str) -> bool {
+    let low = current_q.to_ascii_lowercase();
+    if ["instead", "except", "not ", "never", "without", "actually"]
+        .iter()
+        .any(|p| low.contains(p) && !prev_next_q.to_ascii_lowercase().contains(p))
+    {
+        return false;
+    }
     let a: HashSet<_> = tokenize(prev_next_q).into_iter().collect();
     let b: HashSet<_> = tokenize(current_q).into_iter().collect();
     if a.len() < 3 || b.len() < 3 {

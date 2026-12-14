@@ -12,7 +12,7 @@
     <img src="https://img.shields.io/badge/Rust-2024%20%C2%B7%20unsafe__code%20forbid-DEA584?style=flat-square&logo=rust&logoColor=black" alt="Rust 2024" />
     <img src="https://img.shields.io/badge/Swift-CoreAudio%20Tap%20%2B%20NSPanel-F05138?style=flat-square&logo=swift&logoColor=white" alt="Swift" />
     <img src="https://img.shields.io/badge/Live%20WS%20ASR-292ms%20Gemini%20Live-0EA5E9?style=flat-square" alt="292ms Live WS ASR" />
-    <img src="https://img.shields.io/badge/Nextest-67%20Passed-22C55E?style=flat-square" alt="67 Passed" />
+    <img src="https://img.shields.io/badge/Nextest-69%20Passed-22C55E?style=flat-square" alt="69 Passed" />
     <img src="https://img.shields.io/badge/Cargo%20Audit-0%20Advisories-22C55E?style=flat-square" alt="0 Advisories" />
   </p>
 </div>
@@ -30,9 +30,9 @@
 Rikugan은 확률적 모델 생성과 결정론적 Rust/Swift 가드레일을 엄격히 분리해 이 세 가지 실패를 통제합니다.
 
 1. **순수 Rust + Swift 네이티브 번들 (제로-Python)**: `/Applications/Rikugan.app` 내부에 서명된 `arm64` Mach-O 바이너리 4개(`rikugan-core`, `RikuganHUD`, `Rikugan`, `RikuganAudio`)만 포함합니다. Python, `uv`, `.venv`, OpenSSL 설치가 전혀 필요 없습니다.
-2. **상시 Live WebSocket STT (`gemini-3.5-transcribe-live`, 실측 292 ms)**: `tokio-tungstenite` + `rustls`로 16kHz PCM16 프레임을 `BidiGenerateContent` WebSocket으로 실시간 스트리밍해 중간 자막을 즉시 띄우고, 20초 무음 시 선제 종료(120초 `WS 1008` 끊김 방지)하며, 단절 시 `openai-live`(`gpt-live-transcribe`) 또는 단발 `gemini-3.6-flash`로 무손실 자동 페일오버합니다.
-3. **0 ms `NEXT Q → A` 캐시 히트 + MOSS-Live 1.1 턴 제어 + 텔레프롬프터 HUD**: 이전 턴에 예측한 꼬리질문이 실제로 나오면 사전 답변 `NEXT A`를 **0 ms**로 즉시 고정하고, 생각 멈춤(`uh...`, `let me think...`) 및 패널 간 교차 발화(`Alex, over to you`)에서 오발화를 차단하며, HUD에서 수치 앵커 강조와 **35초 장황화 경고 배너**를 표시합니다.
-4. **옵트인 화면 비전(`--vision`) · 동시통역 이어폰(`--ear-translate`) · `rikugan debrief` 자동 회고**: 0.5fps 변경 감지(diff > 5%) ScreenCaptureKit JPEG로 화이트보드·CoderPad를 접지하고, `gemini-4-live-translate` 한국어 동시통역을 지원하며, 종료 후 4축 합격 루브릭(`rikugan debrief`)을 채점해 `L3_memory`에 자동 누적합니다.
+2. **상시 Live WebSocket STT (`gemini-3.5-transcribe-live`, 실측 292 ms)**: `tokio-tungstenite` + `rustls`로 VAD 경계에 맞춘 16kHz PCM16 프레임을 `BidiGenerateContent` WebSocket(`verbatim` 모드, 턴별 소유권 분리)으로 실시간 스트리밍하고, 20초 무음 시 선제 종료(120초 `WS 1008` 끊김 방지)하며, 단절 시 단발 `gemini-3.6-flash`로 자동 페일오버합니다. 명시적 `--asr openai-live`(`gpt-live-transcribe`, 24kHz 리샘플링)도 지원합니다.
+3. **즉시 `NEXT Q → A` 캐시 히트 + MOSS-Live 1.1 턴 제어 + 텔레프롬프터 HUD**: 이전 턴에 예측한 꼬리질문이 나오면 ASR 직후 `< 1 ms` 캐시 조회로 사전 답변 `NEXT A`를 즉시 표시·스테이징하고, 생각 멈춤(`uh...`, `let me think...`) 및 패널 간 교차 발화에서 오발화를 차단하며, HUD에서 수치 앵커 강조와 **35초 장황화 경고 배너**를 표시합니다.
+4. **옵트인 윈도우 비전(`--vision`) · 동시통역 이어폰(`--ear-translate`) · `rikugan debrief` 자동 회고**: 0.5fps 변경 감지(diff > 5%) ScreenCaptureKit JPEG(`--app` 대상 창 우선 스코핑)로 화이트보드·CoderPad를 접지하고, 바지인 시 즉시 중단되는 `gemini-4-live-translate` 한국어 동시통역과, 실제 지원자 발화를 컨텍스트 수치와 대조 채점해 다음 세션 `L3_memory`에 자동 로드하는 `rikugan debrief`를 제공합니다.
 5. **4계층 자가 정리 컨텍스트 하네스(`L0–L3`) & OS 레벨 비노출 검증**: `--context <dir>`의 `.md`/`.txt`/`.pdf` 문서를 자동 분류해 **Active Topic Lock**·**Entity Boundary Guard**를 동적 생성(`notify` 핫 리로드)하고, `NSWindow.sharingType = .none` + `CaptureCheck`로 화면공유 비노출을 검증합니다.
 
 ---
@@ -70,7 +70,7 @@ Rikugan은 확률적 모델 생성과 결정론적 Rust/Swift 가드레일을 �
 | **BM25 컨텍스트 검색 (`sample_resume.md`, Top 3)** | **0.739 µs/op** | `n = 10,000` | 인메모리 TF/IDF + 정량 지표 부스터 |
 | **1초 16kHz PCM16 RIFF WAV 인코딩** | **8.639 µs/op** | `n = 1,000` | 단일 사전 할당 `Vec<u8>` (44바이트 헤더 + PCM16) |
 | **Live WebSocket STT (`gemini-3.5-transcribe-live`)** | **292.0 ms** | 실측 E2E | 상시 `BidiGenerateContent` WS + VAD `audioStreamEnd` |
-| **EOT → 첫 답변 도달 (`5x-parallel`)** | **890.1 ms** (`NEXT-HIT` 시 0 ms) | 실측 E2E | `QUICK \|\| YES \|\| NO \|\| ASK \|\| NEXT Q→A` 동시 생성 |
+| **EOT → 첫 답변 도달 (`5x-parallel`)** | **890.1 ms** (`NEXT-HIT` 캐시 조회 `< 1 ms`) | 실측 E2E | `QUICK \|\| YES \|\| NO \|\| ASK \|\| NEXT Q→A` 동시 생성 |
 
 ---
 
@@ -264,7 +264,7 @@ export GEMINI_API_KEY="your-key-here"
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 
-# 2. 전체 테스트 스위트 (67개: Live WS STT/Translate 모킹, Vision JPEG, Debrief 루브릭, VAD, ContextHarness, Wiremock HTTP/SSE, CLI, 패리티)
+# 2. 전체 테스트 스위트 (69개: 멀티턴 Live WS STT/OpenAI 24kHz/Translate 모킹, Vision JPEG, Debrief L3 왕복, VAD, ContextHarness, Wiremock HTTP/SSE, CLI, 패리티)
 cargo nextest run --workspace
 
 # 3. 공급망 라이선스 및 취약점 감사

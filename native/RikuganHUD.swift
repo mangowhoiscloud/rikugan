@@ -238,7 +238,10 @@ final class HUDStore: ObservableObject {
                     cards[lastIdx].nextA = na
                     cards[lastIdx].nextAKo = next.answerNextAKo ?? ""
                 }
-                selectedCardId = cards[lastIdx].id
+                // Preserve user's card scroll selection if they are reviewing an earlier card
+                if selectedCardId == nil || selectedCardId == cards[lastIdx].id {
+                    selectedCardId = cards[lastIdx].id
+                }
             } else if next.commitCard == true {
                 let card = AnswerCard(
                     id: nextCardId,
@@ -533,7 +536,7 @@ struct AnswerCardView: View {
                 }
 
                 if card.nextHit {
-                    Text("⚡ 0ms NEXT-HIT")
+                    Text("⚡ NEXT-HIT")
                         .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                         .foregroundStyle(SixEyesPalette.obsidian)
                         .padding(.horizontal, 6.5)

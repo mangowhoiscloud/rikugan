@@ -16,6 +16,7 @@ pub struct UtteranceSegment<'a> {
     pub start_s: f64,
     pub end_s: f64,
     pub audio: &'a [f32],
+    pub unsent_tail: &'a [f32],
     pub is_final: bool,
     pub reason: &'static str,
     pub emitted_monotonic: Instant,
@@ -96,6 +97,8 @@ pub struct AdaptiveVADSegmenter {
     quiet: usize,
     active: bool,
     complete: bool,
+    live_sent_samples: usize,
+    last_discarded_turn: Option<u64>,
 }
 impl AdaptiveVADSegmenter {
     pub fn new(source: Source, c: VadConfig) -> Self {
@@ -121,6 +124,8 @@ impl AdaptiveVADSegmenter {
             quiet: 0,
             active: false,
             complete: false,
+            live_sent_samples: 0,
+            last_discarded_turn: None,
         }
     }
     pub fn update_partial_hint(&mut self, text: &str) {
@@ -128,6 +133,31 @@ impl AdaptiveVADSegmenter {
     }
     pub fn active_turn(&self) -> Option<u64> {
         (!self.audio.is_empty()).then_some(self.turn)
+    }
+    /// Drains newly buffered audio samples for the currently active turn (including
+    /// the 10-frame preroll on onset) so live WebSocket STT sees the exact same sample
+    /// sequence as the VAD buffer.
+    pub fn take_live_audio_delta(&mut self) -> Option<(u64, Vec<f32>)> {
+        if self.audio.is_empty() || self.live_sent_samples >= self.audio.len() {
+            return None;
+        }
+        let delta = self.audio[self.live_sent_samples..].to_vec();
+        self.live_sent_samples = self.audio.len();
+        Some((self.turn, delta))
+    }
+    pub fn take_discarded_turn(&mut self) -> Option<u64> {
+        self.last_discarded_turn.take()
+    }
+    pub fn reset(&mut self) {
+        self.filled = 0;
+        self.preroll.clear();
+        self.audio.clear();
+        self.voiced = 0;
+        self.quiet = 0;
+        self.active = false;
+        self.complete = false;
+        self.live_sent_samples = 0;
+        self.last_discarded_turn = None;
     }
     pub fn push_float32(&mut self, mut samples: &[f32], mut emit: impl FnMut(VadEvent<'_>)) {
         while !samples.is_empty() {
@@ -170,6 +200,7 @@ impl AdaptiveVADSegmenter {
             self.turn += 1;
             self.complete = false;
             self.quiet = 0;
+            self.live_sent_samples = 0;
             for f in self.preroll.drain(..) {
                 self.audio.extend_from_slice(&f)
             }
@@ -214,12 +245,15 @@ impl AdaptiveVADSegmenter {
         };
         let start_s = (self.total - self.audio.len() as u64 / FRAME_SAMPLES as u64) as f64 * 0.02;
         let audio = &self.audio[..self.audio.len() - trim];
+        let tail_start = self.live_sent_samples.min(audio.len());
+        let unsent_tail = &audio[tail_start..];
         emit(VadEvent::Segment(UtteranceSegment {
             source: self.source,
             turn_id: self.turn,
             start_s,
             end_s: start_s + audio.len() as f64 / SAMPLE_RATE as f64,
             audio,
+            unsent_tail,
             is_final,
             reason,
             emitted_monotonic: Instant::now(),
@@ -234,6 +268,8 @@ impl AdaptiveVADSegmenter {
     fn finish(&mut self, reason: &'static str, emit: &mut impl FnMut(VadEvent<'_>)) {
         if self.voiced >= 8 {
             self.emit(reason, emit)
+        } else if !self.audio.is_empty() {
+            self.last_discarded_turn = Some(self.turn);
         }
         if reason != "soft_split" {
             self.unlock(emit)
@@ -242,6 +278,7 @@ impl AdaptiveVADSegmenter {
         self.quiet = 0;
         self.audio.clear();
         self.complete = false;
+        self.live_sent_samples = 0;
     }
     pub fn flush(&mut self, mut emit: impl FnMut(VadEvent<'_>)) {
         self.finish("eof", &mut emit);

@@ -3,13 +3,20 @@ use crate::{
     auth::{AuthCredential, GOOGLE_LIVE_WS_URL},
     config::RikuganConfig,
     live_ws::pcm_f32_to_i16_le_bytes,
+    vad_segmenter::dbfs,
 };
 use anyhow::{Context, Result, anyhow};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::{
     connect_async,
     tungstenite::{
@@ -22,6 +29,8 @@ use tokio_util::task::AbortOnDropHandle;
 
 const PCM_BATCH_SAMPLES: usize = 1600; // 100ms at 16 kHz
 const DEFAULT_TRANSLATE_IDLE_CLOSE: Duration = Duration::from_secs(45);
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LiveTranslateEvent {
@@ -170,42 +179,58 @@ pub fn pcm24k_i16_to_wav_bytes(pcm: &[u8]) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-enum TranslateCmd {
-    Audio(Vec<f32>),
-    SetMuted(bool),
-}
-
 pub struct LiveTranslateHandle {
-    cmd_tx: mpsc::Sender<TranslateCmd>,
-    pub event_rx: mpsc::UnboundedReceiver<LiveTranslateEvent>,
+    audio_tx: mpsc::Sender<Vec<f32>>,
+    muted_tx: watch::Sender<bool>,
+    playback_gen: Arc<AtomicU64>,
     _worker: AbortOnDropHandle<()>,
 }
 
 impl LiveTranslateHandle {
-    pub fn spawn(cfg: LiveTranslateConfig, play_local_audio: bool) -> Self {
-        let (cmd_tx, cmd_rx) = mpsc::channel(64);
-        let (event_tx, event_rx) = mpsc::unbounded_channel();
+    /// Spawns a bounded-memory `gemini-4-live-translate` worker.
+    /// Pass `event_tx: None` in production playback mode so translated PCM packets are
+    /// never duplicated into an unread channel.
+    pub fn spawn(
+        cfg: LiveTranslateConfig,
+        play_local_audio: bool,
+        event_tx: Option<mpsc::Sender<LiveTranslateEvent>>,
+    ) -> Self {
+        let (audio_tx, audio_rx) = mpsc::channel(64);
+        let (muted_tx, muted_rx) = watch::channel(false);
+        let playback_gen = Arc::new(AtomicU64::new(0));
         let worker = AbortOnDropHandle::new(tokio::spawn(run_translate_worker(
             cfg,
             play_local_audio,
-            cmd_rx,
+            audio_rx,
+            muted_rx,
+            playback_gen.clone(),
             event_tx,
         )));
         Self {
-            cmd_tx,
-            event_rx,
+            audio_tx,
+            muted_tx,
+            playback_gen,
             _worker: worker,
         }
     }
 
     pub fn push_audio(&self, samples: &[f32]) {
         if !samples.is_empty() {
-            let _ = self.cmd_tx.try_send(TranslateCmd::Audio(samples.to_vec()));
+            let _ = self.audio_tx.try_send(samples.to_vec());
         }
     }
 
+    /// Reliably updates mute state via `watch<bool>` and immediately increments the
+    /// playback generation so active and queued `afplay` audio cancels on barge-in.
     pub fn set_muted(&self, muted: bool) {
-        let _ = self.cmd_tx.try_send(TranslateCmd::SetMuted(muted));
+        if muted {
+            self.playback_gen.fetch_add(1, Ordering::SeqCst);
+        }
+        let _ = self.muted_tx.send(muted);
+    }
+
+    pub fn current_generation(&self) -> u64 {
+        self.playback_gen.load(Ordering::SeqCst)
     }
 }
 
@@ -224,19 +249,26 @@ async fn connect_translate(cfg: &LiveTranslateConfig) -> Result<WsStream> {
     let (url, headers) = cfg.auth.ws_url_and_headers(&cfg.ws_url)?;
     let mut req = url.into_client_request()?;
     for (k, v) in headers {
-        req.headers_mut().insert(
-            HeaderName::from_bytes(k.as_bytes())?,
-            HeaderValue::from_str(&v)?,
-        );
+        let mut val = HeaderValue::from_str(&v)?;
+        if k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case("x-goog-api-key") {
+            val.set_sensitive(true);
+        }
+        req.headers_mut()
+            .insert(HeaderName::from_bytes(k.as_bytes())?, val);
     }
-    let (mut ws, _) = tokio::time::timeout(Duration::from_secs(6), connect_async(req))
+    let (mut ws, _) = tokio::time::timeout(Duration::from_secs(5), connect_async(req))
         .await
-        .context("Live Translate WebSocket connect timeout")??;
-    ws.send(Message::Text(cfg.setup_message().to_string().into()))
-        .await?;
-    let wait = tokio::time::timeout(Duration::from_secs(8), async {
+        .context("Live Translate WebSocket connect timeout")?
+        .map_err(|e| anyhow!("{}", cfg.auth.redact_text(&e.to_string())))?;
+    tokio::time::timeout(
+        WS_WRITE_TIMEOUT,
+        ws.send(Message::Text(cfg.setup_message().to_string().into())),
+    )
+    .await
+    .context("Live Translate setup write timeout")??;
+    let wait = tokio::time::timeout(Duration::from_secs(6), async {
         while let Some(msg) = ws.next().await {
-            let msg = msg?;
+            let msg = msg.map_err(|e| anyhow!("{}", cfg.auth.redact_text(&e.to_string())))?;
             if let Some(v) = decode_ws_json(msg)
                 && v.get("setupComplete").is_some()
             {
@@ -251,7 +283,14 @@ async fn connect_translate(cfg: &LiveTranslateConfig) -> Result<WsStream> {
     Ok(ws)
 }
 
-async fn play_pcm24k_wav(pcm: Vec<u8>, volume: f32) {
+async fn play_pcm24k_wav_interruptible(
+    pcm: Vec<u8>,
+    volume: f32,
+    mut muted_rx: watch::Receiver<bool>,
+) {
+    if *muted_rx.borrow() {
+        return;
+    }
     let Ok(wav) = pcm24k_i16_to_wav_bytes(&pcm) else {
         return;
     };
@@ -262,32 +301,81 @@ async fn play_pcm24k_wav(pcm: Vec<u8>, volume: f32) {
     if tokio::fs::write(&path, wav).await.is_err() {
         return;
     }
-    let _ = tokio::process::Command::new("afplay")
+    let Ok(mut child) = tokio::process::Command::new("afplay")
         .args(["-v", &volume.clamp(0.05, 1.0).to_string()])
         .arg(&path)
         .kill_on_drop(true)
-        .status()
-        .await;
+        .spawn()
+    else {
+        return;
+    };
+    tokio::select! {
+        _ = child.wait() => {}
+        _ = async {
+            while muted_rx.changed().await.is_ok() {
+                if *muted_rx.borrow() {
+                    break;
+                }
+            }
+        } => {
+            let _ = child.kill().await;
+        }
+    }
+}
+
+async fn flush_batch(stream: &mut WsStream, pcm_batch: &mut Vec<f32>) -> bool {
+    while pcm_batch.len() >= PCM_BATCH_SAMPLES {
+        let chunk: Vec<f32> = pcm_batch.drain(..PCM_BATCH_SAMPLES).collect();
+        let data = STANDARD.encode(pcm_f32_to_i16_le_bytes(&chunk));
+        let msg = json!({
+            "realtimeInput": {
+                "audio": {
+                    "mimeType": "audio/pcm;rate=16000",
+                    "data": data
+                }
+            }
+        });
+        if tokio::time::timeout(
+            WS_WRITE_TIMEOUT,
+            stream.send(Message::Text(msg.to_string().into())),
+        )
+        .await
+        .is_err()
+        {
+            return false;
+        }
+    }
+    true
 }
 
 async fn run_translate_worker(
     cfg: LiveTranslateConfig,
     play_local_audio: bool,
-    mut cmd_rx: mpsc::Receiver<TranslateCmd>,
-    event_tx: mpsc::UnboundedSender<LiveTranslateEvent>,
+    mut audio_rx: mpsc::Receiver<Vec<f32>>,
+    mut muted_rx: watch::Receiver<bool>,
+    playback_gen: Arc<AtomicU64>,
+    event_tx: Option<mpsc::Sender<LiveTranslateEvent>>,
 ) {
     let mut ws: Option<WsStream> = None;
     let mut pcm_batch: Vec<f32> = Vec::with_capacity(PCM_BATCH_SAMPLES * 2);
     let mut out_audio_buf: Vec<u8> = Vec::new();
-    let mut muted = false;
-    let mut last_activity = Instant::now();
-    let mut tick = tokio::time::interval(Duration::from_millis(250));
-    let (play_tx, mut play_rx) = mpsc::channel::<Vec<u8>>(8);
+    let mut last_speech_in = Instant::now();
+    let mut last_audio_out: Option<Instant> = None;
+    let mut connect_failures: u32 = 0;
+    let mut next_connect_allowed = Instant::now();
+    let mut tick = tokio::time::interval(Duration::from_millis(150));
+
+    let (play_tx, mut play_rx) = mpsc::channel::<(u64, Vec<u8>)>(4);
     let vol = cfg.volume;
+    let player_gen = playback_gen.clone();
+    let player_muted = muted_rx.clone();
     let _player = play_local_audio.then(|| {
         AbortOnDropHandle::new(tokio::spawn(async move {
-            while let Some(chunk) = play_rx.recv().await {
-                play_pcm24k_wav(chunk, vol).await;
+            while let Some((epoch, chunk)) = play_rx.recv().await {
+                if *player_muted.borrow() || epoch != player_gen.load(Ordering::SeqCst) {
+                    continue;
+                }
+                play_pcm24k_wav_interruptible(chunk, vol, player_muted.clone()).await;
             }
         }))
     });
@@ -295,59 +383,56 @@ async fn run_translate_worker(
     loop {
         if let Some(stream) = ws.as_mut() {
             tokio::select! {
-                cmd = cmd_rx.recv() => {
-                    let Some(cmd) = cmd else { break };
-                    match cmd {
-                        TranslateCmd::SetMuted(m) => {
-                            muted = m;
-                            if muted { out_audio_buf.clear(); }
+                biased;
+                changed = muted_rx.changed() => {
+                    if changed.is_err() { break; }
+                    if *muted_rx.borrow() {
+                        out_audio_buf.clear();
+                        last_audio_out = None;
+                    }
+                }
+                samples = audio_rx.recv() => {
+                    let Some(samples) = samples else { break };
+                    if dbfs(&samples) > -48.0 {
+                        last_speech_in = Instant::now();
+                    }
+                    pcm_batch.extend_from_slice(&samples);
+                    if !flush_batch(stream, &mut pcm_batch).await {
+                        if let Some(mut s) = ws.take() {
+                            let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, s.close(None)).await;
                         }
-                        TranslateCmd::Audio(samples) => {
-                            last_activity = Instant::now();
-                            pcm_batch.extend_from_slice(&samples);
-                            while pcm_batch.len() >= PCM_BATCH_SAMPLES {
-                                let chunk: Vec<f32> = pcm_batch.drain(..PCM_BATCH_SAMPLES).collect();
-                                let data = STANDARD.encode(pcm_f32_to_i16_le_bytes(&chunk));
-                                let msg = json!({
-                                    "realtimeInput": {
-                                        "audio": {
-                                            "mimeType": "audio/pcm;rate=16000",
-                                            "data": data
-                                        }
-                                    }
-                                });
-                                if stream.send(Message::Text(msg.to_string().into())).await.is_err() {
-                                    ws = None;
-                                    break;
-                                }
-                            }
-                        }
+                        pcm_batch.clear();
                     }
                 }
                 msg = stream.next() => {
                     match msg {
                         Some(Ok(Message::Ping(p))) => {
-                            let _ = stream.send(Message::Pong(p)).await;
+                            let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, stream.send(Message::Pong(p))).await;
                         }
                         Some(Ok(m)) => {
                             if let Some(v) = decode_ws_json(m) {
                                 for ev in parse_live_translate_events(&v) {
-                                    last_activity = Instant::now();
+                                    let muted = *muted_rx.borrow();
                                     match &ev {
                                         LiveTranslateEvent::AudioPcm24k(pcm) if play_local_audio && !muted => {
+                                            last_audio_out = Some(Instant::now());
                                             out_audio_buf.extend_from_slice(pcm);
-                                            // Flush ~1.2s of 24kHz mono PCM16 (~57.6KB) smoothly to afplay
                                             if out_audio_buf.len() >= 57_600 {
                                                 let chunk = std::mem::take(&mut out_audio_buf);
-                                                let _ = play_tx.try_send(chunk);
+                                                let epoch = playback_gen.load(Ordering::SeqCst);
+                                                let _ = play_tx.try_send((epoch, chunk));
                                             }
                                         }
                                         LiveTranslateEvent::GoAway(_) => {
-                                            ws = None;
+                                            if let Some(mut s) = ws.take() {
+                                                let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, s.close(None)).await;
+                                            }
                                         }
                                         _ => {}
                                     }
-                                    let _ = event_tx.send(ev);
+                                    if let Some(tx) = &event_tx {
+                                        let _ = tx.try_send(ev);
+                                    }
                                 }
                             }
                         }
@@ -357,55 +442,61 @@ async fn run_translate_worker(
                     }
                 }
                 _ = tick.tick() => {
-                    if play_local_audio && !muted && !out_audio_buf.is_empty() && last_activity.elapsed() >= Duration::from_millis(600) {
+                    let muted = *muted_rx.borrow();
+                    if play_local_audio
+                        && !muted
+                        && !out_audio_buf.is_empty()
+                        && last_audio_out.is_some_and(|t| t.elapsed() >= Duration::from_millis(600))
+                    {
                         let chunk = std::mem::take(&mut out_audio_buf);
-                        let _ = play_tx.try_send(chunk);
+                        last_audio_out = None;
+                        let epoch = playback_gen.load(Ordering::SeqCst);
+                        let _ = play_tx.try_send((epoch, chunk));
                     }
-                    if last_activity.elapsed() >= DEFAULT_TRANSLATE_IDLE_CLOSE {
-                        let _ = stream.close(None).await;
-                        ws = None;
+                    let output_idle = last_audio_out.is_none_or(|t| t.elapsed() >= DEFAULT_TRANSLATE_IDLE_CLOSE);
+                    if last_speech_in.elapsed() >= DEFAULT_TRANSLATE_IDLE_CLOSE
+                        && output_idle
+                        && let Some(mut s) = ws.take()
+                    {
+                        let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, s.close(None)).await;
                     }
                 }
             }
         } else {
-            let Some(cmd) = cmd_rx.recv().await else {
-                break;
-            };
-            match cmd {
-                TranslateCmd::SetMuted(m) => muted = m,
-                TranslateCmd::Audio(samples) => {
+            tokio::select! {
+                biased;
+                changed = muted_rx.changed() => {
+                    if changed.is_err() { break; }
+                    if *muted_rx.borrow() {
+                        out_audio_buf.clear();
+                        last_audio_out = None;
+                    }
+                }
+                samples = audio_rx.recv() => {
+                    let Some(samples) = samples else { break };
+                    if dbfs(&samples) <= -48.0 || Instant::now() < next_connect_allowed {
+                        continue;
+                    }
+                    last_speech_in = Instant::now();
                     pcm_batch.extend_from_slice(&samples);
                     match connect_translate(&cfg).await {
                         Ok(mut stream) => {
-                            last_activity = Instant::now();
-                            let mut failed = false;
-                            while pcm_batch.len() >= PCM_BATCH_SAMPLES {
-                                let chunk: Vec<f32> =
-                                    pcm_batch.drain(..PCM_BATCH_SAMPLES).collect();
-                                let data = STANDARD.encode(pcm_f32_to_i16_le_bytes(&chunk));
-                                let msg = json!({
-                                    "realtimeInput": {
-                                        "audio": {
-                                            "mimeType": "audio/pcm;rate=16000",
-                                            "data": data
-                                        }
-                                    }
-                                });
-                                if stream
-                                    .send(Message::Text(msg.to_string().into()))
-                                    .await
-                                    .is_err()
-                                {
-                                    failed = true;
-                                    break;
-                                }
-                            }
-                            if !failed {
+                            connect_failures = 0;
+                            if flush_batch(&mut stream, &mut pcm_batch).await {
                                 ws = Some(stream);
+                            } else {
+                                let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, stream.close(None)).await;
+                                pcm_batch.clear();
                             }
                         }
                         Err(e) => {
-                            eprintln!("Live Translate connect failed ({e})");
+                            connect_failures = connect_failures.saturating_add(1);
+                            let backoff_ms = 500u64.saturating_mul(1u64 << connect_failures.min(3));
+                            next_connect_allowed = Instant::now() + Duration::from_millis(backoff_ms);
+                            eprintln!(
+                                "Live Translate connect failed ({}); backing off {backoff_ms}ms",
+                                cfg.auth.redact_text(&e.to_string())
+                            );
                             pcm_batch.clear();
                         }
                     }
@@ -413,12 +504,23 @@ async fn run_translate_worker(
             }
         }
     }
+    if let Some(mut s) = ws {
+        let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, s.close(None)).await;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    async fn bind_loopback() -> Option<TcpListener> {
+        match TcpListener::bind("127.0.0.1:0").await {
+            Ok(l) => Some(l),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => None,
+            Err(e) => panic!("Unexpected loopback bind error: {e}"),
+        }
+    }
 
     #[test]
     fn parse_live_translate_payloads() {
@@ -449,8 +551,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_ws_mock_live_translate_roundtrip() {
-        let Ok(listener) = TcpListener::bind("127.0.0.1:0").await else {
+    async fn local_ws_mock_live_translate_roundtrip_and_mute_generation() {
+        let Some(listener) = bind_loopback().await else {
             return;
         };
         let addr = listener.local_addr().unwrap();
@@ -499,9 +601,11 @@ mod tests {
             glossary_terms: vec!["LangGraph".into(), "Idempotency".into()],
             volume: 0.3,
         };
-        let mut handle = LiveTranslateHandle::spawn(cfg, false);
-        handle.push_audio(&vec![0.05; 1600]);
-        let ev1 = tokio::time::timeout(Duration::from_secs(2), handle.event_rx.recv())
+        let (tx, mut rx) = mpsc::channel(16);
+        let handle = LiveTranslateHandle::spawn(cfg, false, Some(tx));
+        assert_eq!(handle.current_generation(), 0);
+        handle.push_audio(&vec![0.08; 1600]);
+        let ev1 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -509,11 +613,14 @@ mod tests {
             ev1,
             LiveTranslateEvent::OutputTranscript("환불 에이전트를 어떻게 설계하시나요?".into())
         );
-        let ev2 = tokio::time::timeout(Duration::from_secs(2), handle.event_rx.recv())
+        let ev2 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(ev2, LiveTranslateEvent::AudioPcm24k(vec![0u8; 16]));
+        // Barge-in mute must bump playback generation immediately even under saturation
+        handle.set_muted(true);
+        assert_eq!(handle.current_generation(), 1);
         server.await.unwrap();
     }
 }

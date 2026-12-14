@@ -204,6 +204,11 @@ struct DebriefArgs {
         help = "Resume/context directory (writes coaching rules to .rikugan-memory/debrief_coaching.md)"
     )]
     context: Vec<PathBuf>,
+    #[arg(
+        long,
+        help = "Include AI-generated rehearsal cards when no candidate speech is present"
+    )]
+    include_generated: bool,
     #[arg(long, help = "Emit machine-readable JSON instead of Markdown")]
     json: bool,
 }
@@ -512,7 +517,8 @@ async fn main() -> Result<()> {
             pipeline(cfg)?.run_live(args.speaker.as_deref()).await?;
         }
         Commands::Debrief(args) => {
-            let (report, rubric_path, memory_path) = run_debrief(&args.session, &args.context)?;
+            let (report, rubric_path, memory_path) =
+                run_debrief(&args.session, &args.context, args.include_generated)?;
             if args.json {
                 println!(
                     "{}",

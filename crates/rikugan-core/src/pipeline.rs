@@ -10,7 +10,7 @@ use crate::{
     elapsed_ms,
     http_client::HttpClient,
     live_translate::{LiveTranslateConfig, LiveTranslateHandle},
-    live_ws::{DEFAULT_WS_IDLE_CLOSE, LiveSttClient, LiveSttHandle, LiveSttProvider},
+    live_ws::{DEFAULT_WS_IDLE_CLOSE, LiveSttHandle, LiveSttProvider, LiveTurnTranscript},
     prompt_injector::{detect_active_project, is_addressed_to_other_speaker},
     protocol::{HudUpdate, ParsedAnswer, TranscriptPayload, TurnLatencyRecord},
     session_memory::{CANDIDATE, SessionMemoryStore},
@@ -177,6 +177,7 @@ struct AudioTurn {
     start: Instant,
     speaker: String,
     manual: Option<String>,
+    live_rx: Option<oneshot::Receiver<Option<LiveTurnTranscript>>>,
 }
 enum Event {
     Partial(u64, String, String),
@@ -267,7 +268,6 @@ struct TurnContext {
     known_speakers: Vec<String>,
     prev_next: Option<PredictedNext>,
     vision_jpeg: Option<Arc<Vec<u8>>>,
-    live_stt: Option<LiveSttClient>,
 }
 
 impl Engines {
@@ -291,12 +291,20 @@ impl Engines {
                 ..Default::default()
             }
         } else if turn.source == Source::Remote
-            && let Some(live_stt) = &tctx.live_stt
+            && let Some(rx) = turn.live_rx.take()
         {
-            if let Some(live_res) = live_stt
-                .finish_turn(turn.id, Duration::from_millis(1200))
-                .await
-            {
+            let deadline = turn.start + Duration::from_millis(1200);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let live_res = if remaining.is_zero() {
+                None
+            } else {
+                tokio::time::timeout(remaining, rx)
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .flatten()
+            };
+            if let Some(live_res) = live_res {
                 ASRResult {
                     text: live_res.text,
                     translated_text: String::new(),
@@ -337,14 +345,16 @@ impl Engines {
         let answerable = force || (!cross_talk && is_answerable_turn(q));
         let mut first = None;
 
-        // 0ms NEXT Q -> A Cache Hit: if interviewer asked our predicted follow-up, pin next_a immediately!
+        // Instant NEXT Q -> A Cache Hit: if interviewer asked our predicted follow-up, promote next_a immediately
+        // with honest EOT-to-hit elapsed latency.
         if answerable
             && turn.manual.is_none()
             && let Some(pred) = &tctx.prev_next
             && !pred.next_a.is_empty()
             && match_predicted_next_q(&pred.next_q, q)
         {
-            first = Some(0.0);
+            let hit_ms = elapsed_ms(turn.start);
+            first = Some(hit_ms);
             let update = HudUpdate {
                 phase: Some("answering".into()),
                 speaker: Some(speaker.clone()),
@@ -354,9 +364,9 @@ impl Engines {
                 answer_quick_ko: Some(pred.next_a_ko.clone()),
                 badges: Some(hot.badges.clone()),
                 commit_card: Some(true),
-                tier_badge: Some("⚡ NEXT-HIT (0ms)".into()),
+                tier_badge: Some("⚡ NEXT-HIT".into()),
                 next_hit: Some(true),
-                latency_ms: Some(0),
+                latency_ms: Some(hit_ms as u64),
                 ..Default::default()
             };
             let _ = tx.send(Event::Quick(turn.id, Box::new(update)));
@@ -618,6 +628,7 @@ impl RikuganPipeline {
                         audio: vec![],
                         start: Instant::now(),
                         manual: Some(q.clone()),
+                        live_rx: None,
                     });
                 }
             }
@@ -632,6 +643,7 @@ impl RikuganPipeline {
         hud: &HudBridge,
         queue: &mut VecDeque<AudioTurn>,
         partial: &mut Option<AudioTurn>,
+        live_stt: Option<&LiveSttHandle>,
     ) {
         match event {
             VadEvent::BargeIn(b) => {
@@ -673,6 +685,11 @@ impl RikuganPipeline {
                     self.speaker_tracker
                         .speaker_for_window(seg.start_s, seg.end_s)
                 });
+                let live_rx = if seg.is_final && seg.source == Source::Remote {
+                    live_stt.map(|stt| stt.end_turn(seg.turn_id, seg.unsent_tail.to_vec()))
+                } else {
+                    None
+                };
                 let t = AudioTurn {
                     id: seg.turn_id,
                     source: seg.source,
@@ -680,6 +697,7 @@ impl RikuganPipeline {
                     start: seg.emitted_monotonic,
                     speaker: speaker.into(),
                     manual: None,
+                    live_rx,
                 };
                 if seg.is_final {
                     if seg.source == Source::Remote {
@@ -770,24 +788,28 @@ impl RikuganPipeline {
                 .as_ref()
                 .filter(|a| !a.parsed.no_card)
                 .map_or(&empty, |a| &a.parsed);
-            if !p.next_q.is_empty() && !p.next_a.is_empty() {
-                self.prev_next = Some(PredictedNext {
+            self.prev_next = if !p.next_q.is_empty() && !p.next_a.is_empty() {
+                Some(PredictedNext {
                     next_q: p.next_q.clone(),
                     next_a: p.next_a.clone(),
                     next_a_ko: p.next_a_ko.clone(),
-                });
-            }
+                })
+            } else {
+                None
+            };
             let r = c.record(p);
             let quick = self.quick_id.take() == Some(t.id);
             if let Some(a) = &c.ans
                 && !p.say.is_empty()
             {
                 let mut update = card(p, &t.speaker, &c.hot, &a.tier, c.first.unwrap_or(a.ttft_ms));
-                if (self.locked || self.pull && self.cards.current.is_some())
-                    && !quick
-                    && t.manual.is_none()
-                {
-                    self.cards.stage(t.id, update);
+                let should_stage = (self.locked
+                    || (self.pull && self.cards.current.is_some() && !quick))
+                    && t.manual.is_none();
+                if should_stage {
+                    if !self.cards.refine(t.id, update.clone()) {
+                        self.cards.stage(t.id, update);
+                    }
                     hud.send(
                         HudUpdate {
                             phase: Some("listening".into()),
@@ -810,6 +832,15 @@ impl RikuganPipeline {
                         });
                     }
                 } else {
+                    if quick
+                        && let Some(cur) = &self.cards.current
+                        && let Some(pinned_q) = &cur.answer_quick
+                        && !pinned_q.is_empty()
+                    {
+                        // Keep Rust cards.current QUICK identical to Swift's immutable visible QUICK
+                        update.answer_quick = Some(pinned_q.clone());
+                        update.answer_quick_ko = cur.answer_quick_ko.clone();
+                    }
                     if !self.pull && self.cards.staged_count() > 0 {
                         self.cards.staged.clear();
                         update.staged_count = Some(0);
@@ -887,11 +918,27 @@ impl RikuganPipeline {
     ) -> Result<()> {
         let live = replay.is_none();
         let cfg = self.engines.cfg.clone();
+        let has_llm = cfg.google_auth.is_valid() || cfg.anthropic_auth.is_valid();
         ensure!(
-            cfg.google_auth.is_valid()
-                || (cfg.asr_backend == "openai-live" && cfg.openai_auth.is_valid()),
-            "No live Google credentials configured for Gemini Audio ASR"
+            has_llm,
+            "No live Google or Anthropic credentials configured for translation/answers"
         );
+        if cfg.asr_backend == "openai-live" {
+            ensure!(
+                cfg.openai_auth.is_valid(),
+                "No live OpenAI credentials configured for --asr openai-live (set OPENAI_API_KEY)"
+            );
+            if !cfg.google_auth.is_valid() && live && cfg.audio_source != "system" {
+                eprintln!(
+                    "Warning: --asr openai-live without Google credentials disables local mic transcription and unary fallback."
+                );
+            }
+        } else {
+            ensure!(
+                cfg.google_auth.is_valid(),
+                "No live Google credentials configured for Gemini Audio ASR"
+            );
+        }
         if live
             && let Some(name) = speaker
             && self.recent_turns.is_empty()
@@ -925,6 +972,8 @@ impl RikuganPipeline {
         );
         let result = self.drive(replay, speaker, &mut hud).await;
         self.stop_ear();
+        self.latest_vision = None;
+        self.vision_notified = false;
         let mut engine = self.engines.answer.lock().await;
         engine.cancel_refinement();
         engine.cancel_speculative();
@@ -967,7 +1016,7 @@ impl RikuganPipeline {
         let live_translate = if live || cfg.live_translate_ws_url.is_some() {
             let hints = self.engines.index.borrow().harness.vocabulary_hints();
             LiveTranslateConfig::from_config(&cfg, hints)
-                .map(|c| LiveTranslateHandle::spawn(c, live))
+                .map(|c| LiveTranslateHandle::spawn(c, live, None))
         } else {
             None
         };
@@ -1007,7 +1056,6 @@ impl RikuganPipeline {
                     known_speakers: self.known_speakers.clone(),
                     prev_next: self.prev_next.clone(),
                     vision_jpeg: self.fresh_vision_jpeg(),
-                    live_stt: live_stt.as_ref().map(LiveSttHandle::client),
                 };
                 let epoch = self.epoch;
                 working = Some(AbortOnDropHandle::new(tokio::spawn(async move {
@@ -1084,17 +1132,29 @@ impl RikuganPipeline {
                                     {
                                         tr.set_muted(b);
                                     }
-                                    self.vad(e, speaker, hud, &mut queue, &mut partial);
+                                    self.vad(e, speaker, hud, &mut queue, &mut partial, None);
                                 });
                             } else {
                                 remote.push_float32(&samples, |e| {
-                                    self.vad(e, speaker, hud, &mut queue, &mut partial);
+                                    self.vad(
+                                        e,
+                                        speaker,
+                                        hud,
+                                        &mut queue,
+                                        &mut partial,
+                                        live_stt.as_ref(),
+                                    );
                                 });
-                                if let Some(turn_id) = remote.active_turn()
+                                if let Some((turn_id, delta)) = remote.take_live_audio_delta()
                                     && let Some(stt) = &live_stt
                                 {
                                     let sp = speaker.unwrap_or("Interviewer");
-                                    stt.push_audio(turn_id, sp, &samples);
+                                    stt.push_audio(turn_id, sp, &delta);
+                                }
+                                if let Some(discarded) = remote.take_discarded_turn()
+                                    && let Some(stt) = &live_stt
+                                {
+                                    stt.discard_turn(discarded);
                                 }
                                 if let Some(tr) = &live_translate {
                                     tr.push_audio(&samples);
@@ -1114,7 +1174,29 @@ impl RikuganPipeline {
                                 );
                             }
                         }
-                        Some(Frame::Status(tag, msg)) => audio_status(hud, &mut label, tag, &msg),
+                        Some(Frame::Status(tag, msg)) => {
+                            if tag == 5 && msg == "reconnect" {
+                                mic.reset();
+                                self.locked = false;
+                                self.candidate_speech_started = None;
+                                self.ramble_alerted = false;
+                                self.latest_vision = None;
+                                self.vision_notified = false;
+                                if let Some(tr) = &live_translate {
+                                    tr.set_muted(false);
+                                }
+                                hud.send(
+                                    HudUpdate {
+                                        barge_in_locked: Some(false),
+                                        coaching_banner: Some(String::new()),
+                                        vision_active: Some(false),
+                                        ..Default::default()
+                                    },
+                                    true,
+                                );
+                            }
+                            audio_status(hud, &mut label, tag, &msg);
+                        }
                         None => {
                             if let Some(task) = audio.take() {
                                 finished = Some(task.await?);
@@ -1133,6 +1215,16 @@ impl RikuganPipeline {
                             self.quick_id = Some(id);
                             hud.send(*update.clone(), true);
                             self.cards.current = Some(*update);
+                        } else if update.next_hit == Some(true) {
+                            // In PIN mode, stage NEXT-HIT immediately so ⌃⌥N reveals it without waiting for LLM.
+                            self.cards.stage(id, *update);
+                            hud.send(
+                                HudUpdate {
+                                    staged_count: Some(self.cards.staged_count() as u64),
+                                    ..Default::default()
+                                },
+                                true,
+                            );
                         }
                     }
                     Event::Refined(id, epoch, update) => {
@@ -1186,8 +1278,10 @@ impl RikuganPipeline {
                 flushed = true;
                 decoding = None;
                 partial = None;
-                remote.flush(|e| self.vad(e, speaker, hud, &mut queue, &mut partial));
-                mic.flush(|e| self.vad(e, speaker, hud, &mut queue, &mut partial));
+                remote.flush(|e| {
+                    self.vad(e, speaker, hud, &mut queue, &mut partial, live_stt.as_ref());
+                });
+                mic.flush(|e| self.vad(e, speaker, hud, &mut queue, &mut partial, None));
             }
         }
         finished.unwrap_or(Ok(()))

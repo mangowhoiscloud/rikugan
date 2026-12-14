@@ -12,7 +12,7 @@
     <img src="https://img.shields.io/badge/Rust-2024%20%C2%B7%20unsafe__code%20forbid-DEA584?style=flat-square&logo=rust&logoColor=black" alt="Rust 2024" />
     <img src="https://img.shields.io/badge/Swift-CoreAudio%20Tap%20%2B%20NSPanel-F05138?style=flat-square&logo=swift&logoColor=white" alt="Swift" />
     <img src="https://img.shields.io/badge/Live%20WS%20ASR-292ms%20Gemini%20Live-0EA5E9?style=flat-square" alt="292ms Live WS ASR" />
-    <img src="https://img.shields.io/badge/Nextest-67%20Passed-22C55E?style=flat-square" alt="67 Passed" />
+    <img src="https://img.shields.io/badge/Nextest-69%20Passed-22C55E?style=flat-square" alt="69 Passed" />
     <img src="https://img.shields.io/badge/Cargo%20Audit-0%20Advisories-22C55E?style=flat-square" alt="0 Advisories" />
   </p>
 </div>
@@ -30,9 +30,9 @@ Live global interviews and customer engineering calls break for three concrete r
 Rikugan treats live meeting assistance as a **bounded-error real-time systems problem**, separating deterministic Rust/Swift guardrails from fast Gemini model synthesis:
 
 1. **Pure Native Rust + Swift Runtime (Zero Python)**: Ships as four signed Mach-O `arm64` executables inside `/Applications/Rikugan.app` (`rikugan-core`, `RikuganHUD`, `Rikugan`, `RikuganAudio`). Zero `.venv`, zero `uv`, zero OpenSSL system linkage (`rustls`).
-2. **Persistent Live WebSocket STT (`gemini-3.5-transcribe-live`, 292 ms measured)**: Streams 16kHz PCM16 frames over `BidiGenerateContent` WebSocket (`tokio-tungstenite` + `rustls`), surfaces live interim English in real time, closes cleanly on 20s idle (avoiding 120s `WS 1008` drops), and seamlessly fails over to `openai-live` (`gpt-live-transcribe`) or unary `gemini-3.6-flash` with zero dropped audio.
-3. **0 ms `NEXT Q → A` Cache Hit + MOSS-Live 1.1 Turn Discipline + Teleprompter HUD**: Automatically promotes pre-armed `NEXT A` in **0 ms** when the interviewer asks the predicted follow-up, suppresses premature cards on mid-thought pauses (`uh...`, `let me think...`) and panel cross-talk (`Alex, over to you`), highlights quantitative metric anchors in the HUD, and flashes an amber **35s candidate ramble guard** banner.
-4. **Opt-In Live Vision (`--vision`), Ear-Translate (`--ear-translate`) & Automated `rikugan debrief`**: Captures 0.5fps change-diff ScreenCaptureKit JPEGs (`<= 1024px`) for whiteboard/CoderPad grounding, supports simultaneous Korean ear-translation via `gemini-4-live-translate`, and grades saved sessions across a 4-axis passing rubric (`rikugan debrief`) persisted directly into `L3_memory`.
+2. **Persistent Live WebSocket STT (`gemini-3.5-transcribe-live`, 292 ms measured)**: Streams VAD-scoped 16kHz PCM16 frames over `BidiGenerateContent` WebSocket (`tokio-tungstenite` + `rustls`, `verbatim` mode with per-turn ownership), surfaces live interim English, closes proactively on 20s idle (avoiding 120s `WS 1008` drops), and automatically falls back to unary `gemini-3.6-flash` on socket disruption. Explicit `--asr openai-live` (`gpt-live-transcribe`, 24kHz resampled) is also supported.
+3. **Instant `NEXT Q → A` Cache Hit + MOSS-Live 1.1 Turn Discipline + Teleprompter HUD**: Promotes pre-armed `NEXT A` right after ASR (`< 1 ms` cache lookup, staged immediately in PIN mode) when the interviewer asks the predicted follow-up, suppresses premature cards on mid-thought pauses (`uh...`, `let me think...`) and panel cross-talk, highlights quantitative metric anchors in the HUD, and flashes an amber **35s candidate ramble guard** banner.
+4. **Opt-In Window-Scoped Vision (`--vision`), Ear-Translate (`--ear-translate`) & Automated `rikugan debrief`**: Captures 0.5fps change-diff ScreenCaptureKit JPEGs (`<= 1024px`, scoped to `--app` window when running) for whiteboard/CoderPad grounding, supports simultaneous Korean ear-translation via `gemini-4-live-translate` with barge-in playback cancellation, and grades recorded candidate speech across a 4-axis context-verified rubric (`rikugan debrief`) persisted directly into `L3_memory` and auto-loaded on the next session.
 5. **Self-Organizing 4-Layer Context Harness (`L0–L3`) & Hardware-Verified Stealth**: Dynamically builds **Active Topic Lock** + **Entity Boundary Guards** from any local `.md`/`.txt`/`.pdf` folder with `notify` hot-reload, while `NSWindow.sharingType = .none` + `CaptureCheck` verify zero leakage into Zoom/Meet screen shares.
 
 ---
@@ -70,7 +70,7 @@ Measured directly via `rikugan bench-local` (`cargo build --release`, `lto = "th
 | **BM25 Context Harvest (`sample_resume.md`, top 3)** | **0.739 µs/op** | `n = 10,000` | In-memory inverted TF/IDF + metric booster |
 | **1-Second 16kHz PCM16 RIFF WAV Encoding** | **8.639 µs/op** | `n = 1,000` | Single pre-sized `Vec<u8>` buffer (44-byte header + PCM16) |
 | **Live WebSocket STT (`gemini-3.5-transcribe-live`)** | **292.0 ms** | Live E2E | Persistent `BidiGenerateContent` WS + VAD `audioStreamEnd` |
-| **EOT → First Spoken Answer (`5x-parallel`)** | **890.1 ms** (0 ms on `NEXT-HIT`) | Live E2E | Concurrent `QUICK \|\| YES \|\| NO \|\| ASK \|\| NEXT Q→A` |
+| **EOT → First Spoken Answer (`5x-parallel`)** | **890.1 ms** (`< 1 ms` lookup on `NEXT-HIT`) | Live E2E | Concurrent `QUICK \|\| YES \|\| NO \|\| ASK \|\| NEXT Q→A` |
 
 ---
 
@@ -264,7 +264,7 @@ Every PR and push to `main` runs 4 Rust-native CI jobs ([`.github/workflows/ci.y
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 
-# 2. Full test suite (67 tests: Live WS STT/Translate mocks, Vision inline JPEG, Debrief rubric, VAD, ContextHarness, Wiremock HTTP/SSE, CLI, parity)
+# 2. Full test suite (69 tests: multi-turn Live WS STT/OpenAI 24kHz/Translate mocks, Vision inline JPEG, Debrief L3 roundtrip, VAD, ContextHarness, Wiremock HTTP/SSE, CLI, parity)
 cargo nextest run --workspace
 
 # 3. Supply-chain license & vulnerability audit
