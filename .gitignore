@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Swift native builds
+native/.build/
+*.dSYM/
+
+# Local secrets, recordings, and personal context
+.env
+.env.local
+local/
+.rikugan-memory/
+.rikugan-pdf-cache/
+*.wav
+*.mp3
+*.m4a
+*.mp4
+!assets/rikugan_demo.mp4
+*.sqlite3
+*.jsonl
+*.log
+
+# macOS
+.DS_Store
