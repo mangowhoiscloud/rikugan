@@ -4,8 +4,6 @@ import Foundation
 import SwiftUI
 
 // Rikugan.app — Standalone macOS Interview Copilot
-// Design Reference: Meta Muse (calm warm-obsidian surfaces, personalized mascot avatar with
-// presence dot, Three-Layer Status System, human-centric verb status, zero cyber-neon clutter).
 
 private enum SessionMode: String, CaseIterable, Identifiable {
     case zoomPractice = "AI 모의면접"
@@ -29,34 +27,34 @@ private enum SessionMode: String, CaseIterable, Identifiable {
 
 private enum PersonaPreset: String, CaseIterable, Identifiable {
     case custom = "Custom Interview · Local"
-    case elena = "Elena Chen · Horizon AI"
+    case demo = "Demo Interview"
     var id: String { rawValue }
 
     var shortBadge: String {
         switch self {
         case .custom: return "로컬"
-        case .elena: return "데모"
+        case .demo: return "데모"
         }
     }
 
     var interviewerName: String {
         switch self {
         case .custom: return "Interviewer"
-        case .elena: return "Elena Chen"
+        case .demo: return "Demo Interviewer"
         }
     }
 
     var company: String {
         switch self {
         case .custom: return "Target Company"
-        case .elena: return "Horizon AI"
+        case .demo: return "Demo Company"
         }
     }
 
     var contextSubdir: String {
         switch self {
         case .custom: return "local/context"
-        case .elena: return "local/demo-context"
+        case .demo: return "local/demo-context"
         }
     }
 }
@@ -70,7 +68,7 @@ private enum ConnectionPhase {
     case stopped
 }
 
-// Meta Muse-inspired calm dark palette (no harsh purple/cyan neon clichés)
+// Muse-inspired calm dark palette (no harsh purple/cyan neon clichés)
 private enum MuseTheme {
     static let canvas = Color(red: 0.067, green: 0.071, blue: 0.082)        // #111215 warm obsidian
     static let surface = Color(red: 0.102, green: 0.108, blue: 0.125)       // #1A1B20 matte charcoal
@@ -83,7 +81,7 @@ private enum MuseTheme {
     static let secondary = Color(red: 0.620, green: 0.643, blue: 0.690)     // #9EA4B0 calm slate
     static let tertiary = Color(red: 0.435, green: 0.459, blue: 0.506)      // #6F7581 subtle meta
 
-    static let accent = Color(red: 0.294, green: 0.608, blue: 1.000)        // #4B9BFF serene Meta blue
+    static let accent = Color(red: 0.294, green: 0.608, blue: 1.000)        // #4B9BFF accent blue
     static let emerald = Color(red: 0.231, green: 0.808, blue: 0.580)       // #3BCE94 healthy / live
     static let amber = Color(red: 0.961, green: 0.722, blue: 0.255)         // #F5B841 connecting / warn
     static let rose = Color(red: 0.945, green: 0.345, blue: 0.420)          // #F1586B stop / error
@@ -97,7 +95,9 @@ private struct PreflightStatus {
     var outputSampleRate: Int = 0
     var outputMuted: Bool = false
     var egoBrowserAvailable: Bool = false
-    var repoExists: Bool = false
+    var rustBinary: URL?
+    var practicePython: URL?
+    var engineReady: Bool { rustBinary != nil || practicePython != nil }
 }
 
 private enum SystemProbe {
@@ -153,6 +153,10 @@ private enum SystemProbe {
         return st == noErr && val != 0
     }
 
+    static var bundledCore: URL {
+        Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/rikugan-core")
+    }
+
     static func probe(repoPath: String) -> PreflightStatus {
         let zoomRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: "us.zoom.xos").isEmpty
         let outID = defaultOutputDeviceID()
@@ -160,7 +164,21 @@ private enum SystemProbe {
         let sr = sampleRate(outID)
         let muted = isMuted(outID)
         let fm = FileManager.default
-        let repoOK = fm.fileExists(atPath: (repoPath as NSString).appendingPathComponent(".venv/bin/python"))
+        let repo = URL(fileURLWithPath: repoPath, isDirectory: true)
+        let rustBinary = [
+            bundledCore,
+            repo.appendingPathComponent("target/release/rikugan"),
+            repo.appendingPathComponent("native/.build/rikugan-core"),
+        ].first { fm.isExecutableFile(atPath: $0.path) }
+
+        // Only a legacy development checkout can provide the practice bridge.
+        var practicePython: URL?
+        if rustBinary == nil {
+            let python = repo.appendingPathComponent(".venv/bin/python")
+            if fm.isExecutableFile(atPath: python.path) {
+                practicePython = python
+            }
+        }
         let egoPaths = [
             "/usr/local/bin/ego-browser",
             "/opt/homebrew/bin/ego-browser",
@@ -173,7 +191,8 @@ private enum SystemProbe {
             outputSampleRate: sr,
             outputMuted: muted,
             egoBrowserAvailable: egoOK,
-            repoExists: repoOK
+            rustBinary: rustBinary,
+            practicePython: practicePython
         )
     }
 }
@@ -198,8 +217,8 @@ private enum BrandArt {
 
 @MainActor
 private final class RikuganSessionController: ObservableObject {
-    @Published var mode: SessionMode = .zoomPractice
-    @Published var persona: PersonaPreset = .elena
+    @Published var mode: SessionMode = .realMeeting
+    @Published var persona: PersonaPreset = .demo
     @Published var zoomURL: String = ""
     @Published var autoReveal: Bool = false
     @Published var earTTSEnabled: Bool = true
@@ -223,10 +242,17 @@ private final class RikuganSessionController: ObservableObject {
     private var soundTestProc: Process?
 
     init() {
-        let plistRepo = Bundle.main.object(forInfoDictionaryKey: "RikuganRepoPath") as? String
-        let envRepo = ProcessInfo.processInfo.environment["RIKUGAN_HOME"]
-        let fallback = (NSHomeDirectory() as NSString).appendingPathComponent("workspace/rikugan")
-        let resolvedRepo = (envRepo?.isEmpty == false ? envRepo! : (plistRepo?.isEmpty == false ? plistRepo! : fallback))
+        let fm = FileManager.default
+        let resolvedRepo: String
+        if let home = ProcessInfo.processInfo.environment["RIKUGAN_HOME"], !home.isEmpty {
+            resolvedRepo = home
+        } else if fm.isExecutableFile(atPath: SystemProbe.bundledCore.path) {
+            // An installed app needs writable data storage independent of the checkout.
+            resolvedRepo = fm.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/Application Support/Rikugan").path
+        } else {
+            resolvedRepo = fm.homeDirectoryForCurrentUser.appendingPathComponent("workspace/rikugan").path
+        }
         self.repoPath = resolvedRepo
         self.avatarImage = BrandArt.loadImage(resource: "rikugan_avatar", ext: "jpg", repoPath: resolvedRepo)
 
@@ -234,6 +260,7 @@ private final class RikuganSessionController: ObservableObject {
             self.zoomURL = saved
         }
         refreshPreflight()
+        if practiceAvailable { mode = .zoomPractice }
         preflightTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refreshPreflight() }
         }
@@ -245,14 +272,23 @@ private final class RikuganSessionController: ObservableObject {
         return host.contains("zoom.us") && trimmed.contains("/j/")
     }
 
+    var practiceAvailable: Bool {
+        preflight.practicePython != nil && FileManager.default.isReadableFile(
+            atPath: (repoPath as NSString).appendingPathComponent("local/zoom_gemini_live.py")
+        )
+    }
+
     var canStart: Bool {
-        guard !isRunning, preflight.repoExists else { return false }
-        if mode == .zoomPractice { return isZoomURLValid }
-        return true
+        guard !isRunning, preflight.engineReady else { return false }
+        switch mode {
+        case .realMeeting: return preflight.rustBinary != nil
+        case .zoomPractice: return practiceAvailable && isZoomURLValid
+        }
     }
 
     func refreshPreflight() {
         preflight = SystemProbe.probe(repoPath: repoPath)
+        if !isRunning && mode == .zoomPractice && !practiceAvailable { mode = .realMeeting }
     }
 
     func pasteZoomURLFromClipboard() {
@@ -280,7 +316,9 @@ private final class RikuganSessionController: ObservableObject {
     }
 
     func startSession() {
-        guard canStart else { return }
+        let selectedMode = mode
+        refreshPreflight()
+        guard mode == selectedMode, canStart else { return }
         let trimmedURL = zoomURL.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedURL.isEmpty {
             UserDefaults.standard.set(trimmedURL, forKey: "rikugan.lastZoomURL")
@@ -300,19 +338,19 @@ private final class RikuganSessionController: ObservableObject {
             ? "Rikugan HUD와 Zoom 브리지를 깨우는 중이에요..."
             : "스텔스 HUD를 준비하고 있어요..."
 
-        let pyBin = (repoPath as NSString).appendingPathComponent(".venv/bin/python")
+        let repo = URL(fileURLWithPath: repoPath, isDirectory: true)
         let contextPath = (repoPath as NSString).appendingPathComponent(persona.contextSubdir)
         let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: pyBin)
-        proc.currentDirectoryURL = URL(fileURLWithPath: repoPath)
+        proc.currentDirectoryURL = repo
 
         var env = ProcessInfo.processInfo.environment
         let extraPath = "/opt/homebrew/bin:/usr/local/bin:\(NSHomeDirectory())/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-        env["PATH"] = extraPath + ":" + (env["PATH"] ?? "")
-        env["PYTHONUNBUFFERED"] = "1"
-        proc.environment = env
+        let helpers = SystemProbe.bundledCore.deletingLastPathComponent().path
+        env["PATH"] = "\(helpers):\(repoPath)/native/.build:\(extraPath):" + (env["PATH"] ?? "")
 
         if mode == .zoomPractice {
+            proc.executableURL = preflight.practicePython
+            env["PYTHONUNBUFFERED"] = "1"
             var args = [
                 (repoPath as NSString).appendingPathComponent("local/zoom_gemini_live.py"),
                 "--zoom-url", trimmedURL,
@@ -326,9 +364,10 @@ private final class RikuganSessionController: ObservableObject {
             proc.arguments = args
             appendLog("[Launch] AI 모의면접 시작 · \(persona.rawValue) · \(autoReveal ? "AUTO" : "PIN")")
         } else {
+            proc.executableURL = preflight.rustBinary
             let keyringPath = ProcessInfo.processInfo.environment["RIKUGAN_KEYRING"] ?? ""
             var args = [
-                "-m", "rikugan.cli", "run",
+                "run",
                 "--source", "both",
                 "--backend", "tap",
                 "--app", "us.zoom.xos",
@@ -355,6 +394,7 @@ private final class RikuganSessionController: ObservableObject {
             appendLog("[Launch] 실전 면접 스텔스 HUD 시작 · \(persona.rawValue)")
         }
 
+        proc.environment = env
         let pipe = Pipe()
         proc.standardOutput = pipe
         proc.standardError = pipe
@@ -388,6 +428,12 @@ private final class RikuganSessionController: ObservableObject {
         }
 
         do {
+            if mode == .realMeeting {
+                try FileManager.default.createDirectory(
+                    at: URL(fileURLWithPath: contextPath, isDirectory: true),
+                    withIntermediateDirectories: true
+                )
+            }
             try proc.run()
             self.childProcess = proc
         } catch {
@@ -427,7 +473,8 @@ private final class RikuganSessionController: ObservableObject {
             let folder = (p as NSString).deletingLastPathComponent
             NSWorkspace.shared.open(URL(fileURLWithPath: folder))
         } else {
-            let dir = (repoPath as NSString).appendingPathComponent("local/live-sim-sessions")
+            let folder = mode == .realMeeting ? "local/live-sessions" : "local/live-sim-sessions"
+            let dir = (repoPath as NSString).appendingPathComponent(folder)
             NSWorkspace.shared.open(URL(fileURLWithPath: dir))
         }
     }
@@ -489,7 +536,7 @@ private final class RikuganSessionController: ObservableObject {
                 loadReportPreviewIfPresent()
             }
         } else if line.contains("Saved session report:") || line.contains("meeting_report.md") {
-            if let range = line.range(of: "/Users/") {
+            if let range = line.range(of: repoPath) {
                 let candidate = String(line[range.lowerBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
                 if FileManager.default.fileExists(atPath: candidate) {
                     reportPath = candidate
@@ -510,7 +557,7 @@ private final class RikuganSessionController: ObservableObject {
     }
 }
 
-// MARK: - Meta Muse-Inspired Calm Native macOS Interface
+// MARK: - Muse-Inspired Calm Native macOS Interface
 
 private struct RikuganLauncherView: View {
     @ObservedObject var ctrl: RikuganSessionController
@@ -543,7 +590,7 @@ private struct RikuganLauncherView: View {
         .preferredColorScheme(.dark)
     }
 
-    // MARK: Layer 1 & 2 — Meta Muse Brand Header (Mascot Avatar + Live Verb Phrase)
+    // MARK: Layer 1 & 2 — Muse Brand Header (Mascot Avatar + Live Verb Phrase)
 
     private var museBrandHeader: some View {
         let dotColor: Color = {
@@ -556,7 +603,7 @@ private struct RikuganLauncherView: View {
         }()
 
         return HStack(spacing: 14) {
-            // Circular GEODE-Gojo mascot avatar with Muse-style presence dot (zero double-box clutter)
+            // Circular mascot avatar with Muse-style presence dot (zero double-box clutter)
             ZStack(alignment: .bottomTrailing) {
                 Group {
                     if let img = ctrl.avatarImage {
@@ -689,7 +736,7 @@ private struct RikuganLauncherView: View {
 
     private var modeSelectorRow: some View {
         HStack(spacing: 10) {
-            ForEach(SessionMode.allCases) { m in
+            ForEach(SessionMode.allCases.filter { $0 == .realMeeting || ctrl.practiceAvailable }) { m in
                 let selected = (ctrl.mode == m)
                 Button(action: { if !ctrl.isRunning { ctrl.mode = m } }) {
                     HStack(spacing: 11) {
@@ -848,7 +895,8 @@ private struct RikuganLauncherView: View {
                     HStack(spacing: 7) {
                         Image(systemName: "play.fill")
                             .font(.system(size: 11.5))
-                        Text(ctrl.mode == .zoomPractice ? "Zoom 연결 및 리허설 시작" : "실전 스텔스 HUD 시작")
+                        Text(ctrl.mode == .zoomPractice ? "Zoom 연결 및 리허설 시작" :
+                            (ctrl.preflight.rustBinary == nil ? "Rust 엔진을 먼저 빌드해 주세요" : "실전 스텔스 HUD 시작"))
                             .font(.system(size: 13.5, weight: .semibold))
                     }
                     .foregroundStyle(ctrl.canStart ? MuseTheme.canvas : MuseTheme.tertiary)
