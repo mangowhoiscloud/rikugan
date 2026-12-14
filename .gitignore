@@ -1,9 +1,5 @@
-# Python
-__pycache__/
-*.py[cod]
-.venv/
-.pytest_cache/
-*.egg-info/
+# Rust build artifacts
+target/
 dist/
 build/
 
@@ -28,6 +24,3 @@ local/
 
 # macOS
 .DS_Store
-
-# Rust build artifacts
-target/

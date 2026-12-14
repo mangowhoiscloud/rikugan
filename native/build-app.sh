@@ -32,7 +32,7 @@ rm -rf "$APP_LOCAL"
 mkdir -p "$APP_LOCAL/Contents/MacOS" "$APP_LOCAL/Contents/Resources"
 MACOS="$APP_LOCAL/Contents/MacOS"
 install -m 755 "$OUT/RikuganApp" "$MACOS/Rikugan"
-for helper in RikuganAudio RikuganHUD; do
+for helper in RikuganAudio RikuganHUD CaptureCheck; do
   install -m 755 "$OUT/$helper" "$MACOS/$helper"
   codesign --force --sign - "$MACOS/$helper"
 done

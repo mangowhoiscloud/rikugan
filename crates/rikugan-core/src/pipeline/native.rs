@@ -15,18 +15,44 @@ use tokio::{
 use tokio_util::task::AbortOnDropHandle;
 
 pub fn native_binary(name: &str) -> PathBuf {
-    let dir = std::env::var_os("RIKUGAN_NATIVE_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let cwd = Path::new("native/.build");
-            std::env::current_exe()
-                .ok()
-                .and_then(|exe| exe.ancestors().nth(3).map(|dir| dir.join(cwd)))
-                .filter(|dir| dir.is_dir())
-                .unwrap_or_else(|| cwd.into())
-        });
-    let app = dir.join(format!("{name}.app/Contents/MacOS/{name}"));
-    if app.is_file() { app } else { dir.join(name) }
+    resolve_native_binary_from(
+        name,
+        std::env::var_os("RIKUGAN_NATIVE_DIR").map(PathBuf::from),
+        std::env::current_exe().ok(),
+    )
+}
+
+fn resolve_native_binary_from(
+    name: &str,
+    env_dir: Option<PathBuf>,
+    current_exe: Option<PathBuf>,
+) -> PathBuf {
+    let pick = |dir: &Path| {
+        let app = dir.join(format!("{name}.app/Contents/MacOS/{name}"));
+        if app.is_file() {
+            Some(app)
+        } else {
+            let direct = dir.join(name);
+            direct.is_file().then_some(direct)
+        }
+    };
+    if let Some(dir) = env_dir {
+        return pick(&dir).unwrap_or_else(|| dir.join(name));
+    }
+    if let Some(exe) = &current_exe {
+        if let Some(sibling_dir) = exe.parent()
+            && let Some(found) = pick(sibling_dir)
+        {
+            return found;
+        }
+        if let Some(repo_native) = exe.ancestors().nth(3).map(|d| d.join("native/.build"))
+            && let Some(found) = pick(&repo_native)
+        {
+            return found;
+        }
+    }
+    let cwd = Path::new("native/.build");
+    pick(cwd).unwrap_or_else(|| cwd.join(name))
 }
 
 pub struct HudBridge {
@@ -294,6 +320,19 @@ mod tests {
         };
         assert_eq!(s, "x|y|1");
     }
+    #[test]
+    fn resolves_sibling_binary_in_app_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let macos = dir.path().join("Rikugan.app/Contents/MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        let core = macos.join("rikugan-core");
+        let hud = macos.join("RikuganHUD");
+        std::fs::write(&core, b"").unwrap();
+        std::fs::write(&hud, b"").unwrap();
+        let resolved = resolve_native_binary_from("RikuganHUD", None, Some(core));
+        assert_eq!(resolved, hud);
+    }
+
     #[tokio::test]
     async fn reject_corrupt_frames_before_allocation() {
         for data in [
