@@ -4,15 +4,23 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 REPO_DIR="$(cd "$ROOT/.." && pwd)"
 OUT="$ROOT/.build"
-APP_LOCAL="$OUT/Rikugan.app"
-APP_INSTALL="/Applications/Rikugan.app"
+cd "$REPO_DIR"
+APP_LOCAL="native/.build/Rikugan.app"
+INSTALL_DIR="${RIKUGAN_INSTALL_DIR:-/Applications}"
+APP_INSTALL="$INSTALL_DIR/Rikugan.app"
 ICON_SRC="${RIKUGAN_ICON_SRC:-$REPO_DIR/assets/rikugan_icon.jpg}"
 
 mkdir -p "$OUT"
+export MACOSX_DEPLOYMENT_TARGET=14.2
+export CLANG_MODULE_CACHE_PATH="$OUT/ModuleCache"
 
-# Ensure native helper bundles (RikuganAudio.app, RikuganHUD.app) are up-to-date
-if [[ ! -x "$OUT/RikuganAudio.app/Contents/MacOS/RikuganAudio" || ! -x "$OUT/RikuganHUD.app/Contents/MacOS/RikuganHUD" ]]; then
+if [[ ! -x "$OUT/RikuganAudio" || ! -x "$OUT/RikuganHUD" ||
+      "$ROOT/AudioCapture.swift" -nt "$OUT/RikuganAudio" ||
+      "$ROOT/RikuganHUD.swift" -nt "$OUT/RikuganHUD" ||
+      "$ROOT/build.sh" -nt "$OUT/RikuganAudio" ]]; then
   bash "$ROOT/build.sh"
+elif [[ -f Cargo.toml ]]; then
+  bash "$ROOT/build.sh" --core-only
 fi
 
 echo "Building standalone Rikugan.app (SwiftUI + CoreAudio Preflight + Zoom Session Manager)..."
@@ -22,7 +30,18 @@ swiftc -O -parse-as-library \
 
 rm -rf "$APP_LOCAL"
 mkdir -p "$APP_LOCAL/Contents/MacOS" "$APP_LOCAL/Contents/Resources"
-cp -f "$OUT/RikuganApp" "$APP_LOCAL/Contents/MacOS/Rikugan"
+MACOS="$APP_LOCAL/Contents/MacOS"
+install -m 755 "$OUT/RikuganApp" "$MACOS/Rikugan"
+for helper in RikuganAudio RikuganHUD; do
+  install -m 755 "$OUT/$helper" "$MACOS/$helper"
+  codesign --force --sign - "$MACOS/$helper"
+done
+if [[ -f "$OUT/rikugan-core" ]]; then
+  install -m 755 "$OUT/rikugan-core" "$MACOS/rikugan-core"
+  codesign --force --sign - "$MACOS/rikugan-core"
+else
+  echo "Rust core unavailable. This development build cannot start real meetings." >&2
+fi
 
 # Copy mascot avatar & Six-Eyes artwork into Resources
 HERO_SRC="${RIKUGAN_HERO_SRC:-$REPO_DIR/assets/rikugan_hero.jpg}"
@@ -40,7 +59,7 @@ fi
 # Build macOS .icns icon if source artwork exists
 ICNS_KEY=""
 if [[ -f "$ICON_SRC" ]]; then
-  ICONSET="$OUT/Rikugan.iconset"
+  ICONSET="native/.build/Rikugan.iconset"
   rm -rf "$ICONSET"
   mkdir -p "$ICONSET"
   for sz in 16 32 128 256 512; do
@@ -48,7 +67,16 @@ if [[ -f "$ICON_SRC" ]]; then
     sz2=$((sz * 2))
     sips -s format png -z "$sz2" "$sz2" "$ICON_SRC" --out "$ICONSET/icon_${sz}x${sz}@2x.png" >/dev/null
   done
-  iconutil -c icns "$ICONSET" -o "$APP_LOCAL/Contents/Resources/Rikugan.icns"
+  ICNS="$APP_LOCAL/Contents/Resources/Rikugan.icns"
+  if ! iconutil -c icns "$ICONSET" -o "$ICNS" 2>/dev/null; then
+    # iconutil can reject valid icon sets in a sandbox.
+    echo "Using tiff2icns for the application icon."
+    for sz in 16 32 128 256 512; do
+      sips -s format tiff "$ICONSET/icon_${sz}x${sz}.png" --out "$ICONSET/$sz.tiff" >/dev/null
+    done
+    tiffutil -catnosizecheck "$ICONSET"/*.tiff -out "$ICONSET/all.tiff" >/dev/null
+    tiff2icns "$ICONSET/all.tiff" "$ICNS"
+  fi
   rm -rf "$ICONSET"
   ICNS_KEY="<key>CFBundleIconFile</key><string>Rikugan</string>"
 fi
@@ -59,7 +87,7 @@ cat > "$APP_LOCAL/Contents/Info.plist" <<PLIST
 <plist version="1.0">
 <dict>
   <key>CFBundleExecutable</key><string>Rikugan</string>
-  <key>CFBundleIdentifier</key><string>ai.mangowhois.rikugan.app</string>
+  <key>CFBundleIdentifier</key><string>app.rikugan.desktop</string>
   <key>CFBundleName</key><string>Rikugan</string>
   <key>CFBundleDisplayName</key><string>Rikugan</string>
   <key>CFBundleShortVersionString</key><string>1.0.0</string>
@@ -68,17 +96,34 @@ cat > "$APP_LOCAL/Contents/Info.plist" <<PLIST
   <key>LSMinimumSystemVersion</key><string>14.2</string>
   <key>NSHighResolutionCapable</key><true/>
   ${ICNS_KEY}
-  <key>RikuganRepoPath</key><string>${REPO_DIR}</string>
+  <key>NSAudioCaptureUsageDescription</key><string>Rikugan captures meeting audio for live captions.</string>
+  <key>NSMicrophoneUsageDescription</key><string>Rikugan uses the microphone to detect when you speak.</string>
 </dict>
 </plist>
 PLIST
 
-codesign --force --deep --sign - "$APP_LOCAL" >/dev/null 2>&1 || true
+codesign --force --sign - "$APP_LOCAL"
+codesign --verify --deep --strict "$APP_LOCAL"
+echo "Built and verified $APP_LOCAL"
 
-# Install into /Applications/Rikugan.app for Spotlight / Launchpad / Finder double-click
-rm -rf "$APP_INSTALL"
-cp -R "$APP_LOCAL" "$APP_INSTALL"
-codesign --force --deep --sign - "$APP_INSTALL" >/dev/null 2>&1 || true
+if [[ ! -x "$MACOS/rikugan-core" && -d "$APP_INSTALL" ]]; then
+  echo "Keeping the existing $APP_INSTALL until the Rust core is available." >&2
+  exit 0
+fi
 
-echo "Installed standalone app: $APP_INSTALL"
-ls -ld "$APP_INSTALL" "$APP_INSTALL/Contents/MacOS/Rikugan" "$APP_INSTALL/Contents/Resources/Rikugan.icns" 2>/dev/null || true
+# Stage the verified copy on the destination volume before replacing the old app.
+STAGE="$(mktemp -d "$INSTALL_DIR/.rikugan.XXXXXXXX")"
+ditto "$APP_LOCAL" "$STAGE/Rikugan.app"
+codesign --verify --deep --strict "$STAGE/Rikugan.app"
+if [[ -e "$APP_INSTALL" ]]; then
+  mv "$APP_INSTALL" "$STAGE/previous.app"
+fi
+if ! mv "$STAGE/Rikugan.app" "$APP_INSTALL"; then
+  if [[ -d "$STAGE/previous.app" ]]; then
+    mv "$STAGE/previous.app" "$APP_INSTALL"
+  fi
+  exit 1
+fi
+rm -rf "$STAGE"
+
+echo "Installed $APP_INSTALL"
