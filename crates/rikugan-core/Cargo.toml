@@ -1,0 +1,33 @@
+[package]
+name = "rikugan-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+base64 = "0.22"
+time = { version = "0.3", features = ["formatting", "local-offset"] }
+hound = "3.5"
+libc = "0.2"
+notify = { version = "8", default-features = false, features = ["macos_kqueue"] }
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["http2", "rustls-tls", "json", "stream"] }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json.workspace = true
+tempfile = "3"
+tokio.workspace = true
+tokio-util = { version = "0.7", features = ["rt"] }
+walkdir = "2"
+
+[dev-dependencies]
+futures-util = "0.3"
+http = "1"
+wiremock = "0.6"
+
+[[bench]]
+name = "core_bench"
+harness = false
