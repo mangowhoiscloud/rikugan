@@ -125,13 +125,16 @@ private final class VisionCaptureController: @unchecked Sendable {
                         let filter: SCContentFilter
                         let cfg = SCStreamConfiguration()
                         cfg.showsCursor = false
-                        // Scope capture to target meeting app's main window when specified and visible
-                        if let bid = self.bundleID, !bid.isEmpty,
-                           let targetWin = content.windows.first(where: {
-                               ($0.owningApplication?.bundleIdentifier == bid ||
-                                ($0.owningApplication?.bundleIdentifier.hasPrefix(bid + ".") ?? false)) &&
-                               $0.isOnScreen && $0.frame.width >= 320 && $0.frame.height >= 240
-                           }) {
+                        // Fail-closed window scope: when --app <bundleID> is set, ONLY capture that app's
+                        // visible window (never fall back to leaking the entire desktop if minimized/closed).
+                        if let bid = self.bundleID, !bid.isEmpty {
+                            guard let targetWin = content.windows.first(where: {
+                                ($0.owningApplication?.bundleIdentifier == bid ||
+                                 ($0.owningApplication?.bundleIdentifier.hasPrefix(bid + ".") ?? false)) &&
+                                $0.isOnScreen && $0.frame.width >= 320 && $0.frame.height >= 240
+                            }) else {
+                                return
+                            }
                             filter = SCContentFilter(desktopIndependentWindow: targetWin)
                             cfg.width = min(Int(targetWin.frame.width), 1024)
                             cfg.height = max(1, Int(targetWin.frame.height * Double(cfg.width) / max(1.0, targetWin.frame.width)))

@@ -299,15 +299,35 @@ pub fn run_debrief(
     let known_metrics: HashSet<String> = ctx
         .as_ref()
         .map(|c| {
+            // Pull supporting evidence STRICTLY from L0_profile / L1_projects (never from L3_memory
+            // debrief coaching notes, so previously rejected claims cannot self-validate).
+            let allowed_sources: HashSet<&str> = c
+                .harness
+                .documents
+                .iter()
+                .filter(|d| matches!(d.layer, "L0_profile" | "L1_projects"))
+                .map(|d| d.name.as_str())
+                .collect();
             c.harness
                 .projects
                 .iter()
                 .flat_map(|p| p.metrics.iter())
                 .map(|m| normalize_metric(m))
                 .chain(
-                    metric_re
-                        .find_iter(&c.pinned_fact_sheet)
-                        .map(|m| normalize_metric(m.as_str())),
+                    c.chunks
+                        .iter()
+                        .filter(|ch| allowed_sources.contains(ch.source.as_str()))
+                        .flat_map(|ch| {
+                            ch.metrics
+                                .iter()
+                                .map(|m| normalize_metric(m))
+                                .chain(
+                                    metric_re
+                                        .find_iter(&ch.text)
+                                        .map(|m| normalize_metric(m.as_str())),
+                                )
+                                .collect::<Vec<_>>()
+                        }),
                 )
                 .collect()
         })
@@ -643,7 +663,7 @@ mod tests {
         std::fs::create_dir_all(&ctx_dir).unwrap();
         std::fs::write(
             ctx_dir.join("01_projects.md"),
-            "## AlphaGateway\nCut p99 latency to 45ms.\n",
+            "## AlphaGateway\nBuilt an idempotent payment gateway in Rust that cut p99 latency to 45ms under production traffic.\n",
         )
         .unwrap();
 
@@ -668,9 +688,13 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let (fake_rep, _, _) = run_debrief(&fake_rec, &[ctx_dir], true).unwrap();
+        let (fake_rep, _, _) =
+            run_debrief(&fake_rec, std::slice::from_ref(&ctx_dir), true).unwrap();
         // Unverified 999% must NOT get 25/25 metric grounding
         assert!(fake_rep.axes[2].score <= 8);
         assert!(fake_rep.total_score < 90);
+        // Running a second debrief after debrief_coaching.md was written must STILL reject 999%
+        let (fake_rep2, _, _) = run_debrief(&fake_rec, &[ctx_dir], true).unwrap();
+        assert!(fake_rep2.axes[2].score <= 8);
     }
 }

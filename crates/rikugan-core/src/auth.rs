@@ -119,11 +119,17 @@ impl AuthCredential {
         Ok((url.into(), headers))
     }
     pub fn redact_text(&self, text: &str) -> String {
-        if self.secret.is_empty() {
+        let mut out = if self.secret.is_empty() {
             text.to_owned()
         } else {
             text.replace(&self.secret, "[redacted]")
+        };
+        if out.contains("key=") {
+            out = re!(r"(?i)([?&]key=)[^&\s]+")
+                .replace_all(&out, "${1}[redacted]")
+                .into_owned();
         }
+        out
     }
     pub fn redacted_summary(&self) -> Value {
         let safe = |s: &str| {

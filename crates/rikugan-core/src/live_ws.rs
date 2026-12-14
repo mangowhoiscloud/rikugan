@@ -208,7 +208,8 @@ impl LiveSttProvider {
                         "audio": {
                             "input": {
                                 "format": { "type": "audio/pcm", "rate": 24000 },
-                                "transcription": tr
+                                "transcription": tr,
+                                "turn_detection": null
                             }
                         }
                     }
@@ -552,10 +553,7 @@ async fn connect_provider(provider: &LiveSttProvider) -> Result<WsStream> {
                     }
                     LiveSttProvider::OpenAI { .. } => {
                         let ty = v.get("type").and_then(Value::as_str).unwrap_or_default();
-                        if matches!(
-                            ty,
-                            "session.updated" | "transcription_session.updated" | "session.created"
-                        ) {
+                        if matches!(ty, "session.updated" | "transcription_session.updated") {
                             return Ok::<(), anyhow::Error>(());
                         }
                         if let Some(LiveSttEvent::Error(e)) = parse_openai_live_event(&v) {
@@ -716,6 +714,12 @@ async fn run_worker(
                                     active_interim.clear();
                                     active_finalized.clear();
                                     pcm_batch.clear();
+                                    if send_ws_text(stream, provider.clear_buffer_message().to_string()).await.is_err()
+                                        && let Some(s) = ws.take()
+                                    {
+                                        close_ws_bounded(s).await;
+                                        fail_all_pending(&mut pending_turns);
+                                    }
                                 }
                                 let _ = reply.send(None);
                                 continue;
@@ -829,11 +833,11 @@ async fn run_worker(
                                     }
                                     Some(LiveSttEvent::Final { text, item_id }) => {
                                         last_activity = Instant::now();
+                                        // Strict item_id correlation for OpenAI: discard unmatched/expired completions
                                         let matched_idx = if let Some(id) = item_id.as_deref() {
                                             pending_turns
                                                 .iter()
                                                 .position(|p| p.openai_item_id.as_deref() == Some(id))
-                                                .or_else(|| (!pending_turns.is_empty()).then_some(0))
                                         } else {
                                             (!pending_turns.is_empty()).then_some(0)
                                         };
@@ -855,7 +859,9 @@ async fn run_worker(
                                                 close_ws_bounded(s).await;
                                                 go_away_pending = false;
                                             }
-                                        } else if let Some(tid) = active_turn_id {
+                                        } else if item_id.is_none()
+                                            && let Some(tid) = active_turn_id
+                                        {
                                             active_finalized = reconcile_transcript(&active_finalized, &text);
                                             active_interim.clear();
                                             let _ = interim_tx.send(LiveInterimUpdate {
@@ -917,14 +923,8 @@ async fn run_worker(
                             break;
                         }
                         if let Some(turn) = pending_turns.pop_front() {
-                            let res = (turn.audio_complete && !turn.accumulated.is_empty()).then(|| {
-                                LiveTurnTranscript {
-                                    text: turn.accumulated,
-                                    backend: backend.clone(),
-                                    decode_ms: elapsed_ms(turn.started),
-                                }
-                            });
-                            let _ = turn.reply.send(res);
+                            // Never return unfinalized partial text on timeout; fall back cleanly to unary VAD audio.
+                            let _ = turn.reply.send(None);
                         }
                     }
                     if active_turn_id.is_none()

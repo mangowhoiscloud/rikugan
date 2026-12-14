@@ -88,13 +88,14 @@ impl Cards {
         true
     }
     pub fn reveal_next_staged_card(&mut self) -> bool {
-        let Some((_, mut update)) = self.staged.pop_back() else {
-            return false;
-        };
+        self.reveal_next_staged_with_id().is_some()
+    }
+    pub fn reveal_next_staged_with_id(&mut self) -> Option<u64> {
+        let (id, mut update) = self.staged.pop_back()?;
         self.staged.clear();
         update.staged_count = Some(0);
         self.current = Some(update);
-        true
+        Some(id)
     }
 }
 
@@ -291,18 +292,25 @@ impl Engines {
                 ..Default::default()
             }
         } else if turn.source == Source::Remote
-            && let Some(rx) = turn.live_rx.take()
+            && let Some(mut rx) = turn.live_rx.take()
         {
-            let deadline = turn.start + Duration::from_millis(1200);
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let live_res = if remaining.is_zero() {
-                None
-            } else {
-                tokio::time::timeout(remaining, rx)
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .flatten()
+            // Check immediately for an already-completed live transcript before enforcing deadline
+            let live_res = match rx.try_recv() {
+                Ok(res) => res,
+                Err(oneshot::error::TryRecvError::Closed) => None,
+                Err(oneshot::error::TryRecvError::Empty) => {
+                    let deadline = turn.start + Duration::from_millis(1200);
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        None
+                    } else {
+                        tokio::time::timeout(remaining, rx)
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .flatten()
+                    }
+                }
             };
             if let Some(live_res) = live_res {
                 ASRResult {
@@ -572,8 +580,16 @@ impl RikuganPipeline {
         })));
     }
     fn reveal(&mut self, hud: &HudBridge) -> bool {
-        if !self.cards.reveal_next_staged_card() {
+        let Some(id) = self.cards.reveal_next_staged_with_id() else {
             return false;
+        };
+        if self
+            .cards
+            .current
+            .as_ref()
+            .is_some_and(|c| c.next_hit == Some(true))
+        {
+            self.quick_id = Some(id);
         }
         if let Some(card) = &self.cards.current {
             hud.send(card.clone(), true)
@@ -1175,13 +1191,15 @@ impl RikuganPipeline {
                             }
                         }
                         Some(Frame::Status(tag, msg)) => {
-                            if tag == 5 && msg == "reconnect" {
+                            if tag == 5 && (msg == "reconnect" || msg.starts_with("mic_rebound")) {
                                 mic.reset();
                                 self.locked = false;
                                 self.candidate_speech_started = None;
                                 self.ramble_alerted = false;
-                                self.latest_vision = None;
-                                self.vision_notified = false;
+                                if msg == "reconnect" {
+                                    self.latest_vision = None;
+                                    self.vision_notified = false;
+                                }
                                 if let Some(tr) = &live_translate {
                                     tr.set_muted(false);
                                 }
@@ -1189,7 +1207,7 @@ impl RikuganPipeline {
                                     HudUpdate {
                                         barge_in_locked: Some(false),
                                         coaching_banner: Some(String::new()),
-                                        vision_active: Some(false),
+                                        vision_active: (msg == "reconnect").then_some(false),
                                         ..Default::default()
                                     },
                                     true,
@@ -1239,6 +1257,7 @@ impl RikuganPipeline {
                     Event::Failed(e) => {
                         working = None;
                         self.quick_id = None;
+                        self.prev_next = None;
                         if !live { return Err(e) }
                         eprintln!("Turn failed: {e}");
                     }

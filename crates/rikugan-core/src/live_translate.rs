@@ -335,13 +335,14 @@ async fn flush_batch(stream: &mut WsStream, pcm_batch: &mut Vec<f32>) -> bool {
                 }
             }
         });
-        if tokio::time::timeout(
-            WS_WRITE_TIMEOUT,
-            stream.send(Message::Text(msg.to_string().into())),
-        )
-        .await
-        .is_err()
-        {
+        if !matches!(
+            tokio::time::timeout(
+                WS_WRITE_TIMEOUT,
+                stream.send(Message::Text(msg.to_string().into())),
+            )
+            .await,
+            Ok(Ok(()))
+        ) {
             return false;
         }
     }
@@ -437,6 +438,8 @@ async fn run_translate_worker(
                             }
                         }
                         Some(Err(_)) | None => {
+                            out_audio_buf.clear();
+                            last_audio_out = None;
                             ws = None;
                         }
                     }
