@@ -170,11 +170,13 @@ impl HudBridge {
 pub(crate) enum Frame {
     Samples(bool, Vec<f32>),
     Status(u8, String),
+    VisionJpeg(Vec<u8>),
 }
 pub(crate) async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> Result<Frame> {
     let tag = reader.read_u8().await?;
     let size = reader.read_u32_le().await? as usize;
-    ensure!(size <= 4_000_000, "Invalid audio frame length {size}");
+    let max_size = if tag == 7 { 512_000 } else { 4_000_000 };
+    ensure!(size <= max_size, "Invalid audio frame length {size}");
     let mut buf = vec![0; size];
     reader.read_exact(&mut buf).await?;
     if tag <= 1 {
@@ -184,6 +186,8 @@ pub(crate) async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> Result<
             tag == 1,
             samples.iter().map(|s| f32::from_le_bytes(*s)).collect(),
         ))
+    } else if tag == 7 {
+        Ok(Frame::VisionJpeg(buf))
     } else {
         Ok(Frame::Status(
             tag,
@@ -202,18 +206,19 @@ async fn supervise_helper(cfg: &RikuganConfig, tx: mpsc::Sender<Frame>, bin: &Pa
     );
     let mut delay = 500;
     loop {
-        let mut child = Command::new(bin)
-            .args([
-                "--source",
-                &cfg.audio_source,
-                "--backend",
-                &cfg.audio_backend,
-                "--app",
-                &cfg.zoom_app_bundle,
-            ])
-            .kill_on_drop(true)
-            .stdout(Stdio::piped())
-            .spawn()?;
+        let mut cmd = Command::new(bin);
+        cmd.args([
+            "--source",
+            &cfg.audio_source,
+            "--backend",
+            &cfg.audio_backend,
+            "--app",
+            &cfg.zoom_app_bundle,
+        ]);
+        if cfg.vision_enabled {
+            cmd.arg("--vision");
+        }
+        let mut child = cmd.kill_on_drop(true).stdout(Stdio::piped()).spawn()?;
         let mut stdout = BufReader::new(child.stdout.take().context("audio stdout")?);
         loop {
             match read_frame(&mut stdout).await {
@@ -325,6 +330,13 @@ mod tests {
             panic!()
         };
         assert_eq!(s, "x|y|1");
+        let Frame::VisionJpeg(jpeg) = read_frame(&mut &b"\x07\x04\0\0\0\xff\xd8\xff\xd9"[..])
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(jpeg, [0xff, 0xd8, 0xff, 0xd9]);
     }
     #[test]
     fn resolves_sibling_binary_in_app_bundle() {

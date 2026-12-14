@@ -157,6 +157,10 @@ fn signature(paths: &[PathBuf]) -> Signature {
                     .take(80)
                     .map(|e| e.into_path()),
             );
+            let coaching = path.join(".rikugan-memory/debrief_coaching.md");
+            if coaching.is_file() && files.len() < 80 {
+                files.push(coaching);
+            }
         }
         if files.len() >= 80 {
             break;

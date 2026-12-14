@@ -9,7 +9,10 @@ use std::{
 use tokio::process::Command;
 
 pub const GOOGLE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
+pub const GOOGLE_LIVE_WS_URL: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 pub const ANTHROPIC_URL: &str = "https://api.anthropic.com/v1";
+pub const OPENAI_URL: &str = "https://api.openai.com/v1";
+pub const OPENAI_LIVE_WS_URL: &str = "wss://api.openai.com/v1/realtime?intent=transcription";
 pub const GEMINI_OAUTH_SCOPES: &str = "https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/generative-language.retriever";
 
 #[derive(Clone)]
@@ -81,6 +84,52 @@ impl AuthCredential {
     }
     pub fn anthropic_headers(&self) -> Result<HeaderMap> {
         self.headers(false)
+    }
+    pub fn ws_url_and_headers(&self, base_ws_url: &str) -> Result<(String, Vec<(String, String)>)> {
+        anyhow::ensure!(
+            self.is_valid(),
+            "No live {} credentials configured for WebSocket",
+            self.provider
+        );
+        let mut url = reqwest::Url::parse(base_ws_url)?;
+        let mut headers = Vec::new();
+        match self.provider {
+            "google" => {
+                if self.mode == "api_key" {
+                    url.query_pairs_mut().append_pair("key", &self.secret);
+                } else {
+                    headers.push(("Authorization".into(), format!("Bearer {}", self.secret)));
+                    if let Some(proj) = self
+                        .extra_headers
+                        .get("x-goog-user-project")
+                        .and_then(|v| v.to_str().ok())
+                    {
+                        headers.push(("x-goog-user-project".into(), proj.to_owned()));
+                    }
+                }
+            }
+            "openai" => {
+                headers.push(("Authorization".into(), format!("Bearer {}", self.secret)));
+                headers.push(("OpenAI-Beta".into(), "realtime=v1".into()));
+            }
+            _ => {
+                headers.push(("Authorization".into(), format!("Bearer {}", self.secret)));
+            }
+        }
+        Ok((url.into(), headers))
+    }
+    pub fn redact_text(&self, text: &str) -> String {
+        let mut out = if self.secret.is_empty() {
+            text.to_owned()
+        } else {
+            text.replace(&self.secret, "[redacted]")
+        };
+        if out.contains("key=") {
+            out = re!(r"(?i)([?&]key=)[^&\s]+")
+                .replace_all(&out, "${1}[redacted]")
+                .into_owned();
+        }
+        out
     }
     pub fn redacted_summary(&self) -> Value {
         let safe = |s: &str| {
@@ -307,6 +356,20 @@ pub async fn resolve_anthropic_auth(env: &Env, file: Option<&Path>) -> AuthCrede
         return c.with_secret("api_key", k, "keychain:rikugan.anthropic");
     }
     keyring(c, env, file, "anthropic")
+}
+pub async fn resolve_openai_auth(env: &Env, file: Option<&Path>) -> AuthCredential {
+    let c = AuthCredential::new("openai", var(env, "OPENAI_BASE_URL").unwrap_or(OPENAI_URL));
+    if let Some(s) = var(env, "OPENAI_API_KEY") {
+        return c.with_secret("bearer", s.into(), "env:OPENAI_API_KEY");
+    }
+    if let Some(k) = read_keychain_secret("openai").await {
+        return c.with_secret("bearer", k, "keychain:rikugan.openai");
+    }
+    let mut kr = keyring(c, env, file, "openai");
+    if kr.is_valid() {
+        kr.mode = "bearer";
+    }
+    kr
 }
 #[cfg(test)]
 mod tests {

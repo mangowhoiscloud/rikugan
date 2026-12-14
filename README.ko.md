@@ -11,8 +11,8 @@
     <img src="https://img.shields.io/badge/macOS-14.2%2B%20Apple%20Silicon-000000?style=flat-square&logo=apple" alt="macOS 14.2+" />
     <img src="https://img.shields.io/badge/Rust-2024%20%C2%B7%20unsafe__code%20forbid-DEA584?style=flat-square&logo=rust&logoColor=black" alt="Rust 2024" />
     <img src="https://img.shields.io/badge/Swift-CoreAudio%20Tap%20%2B%20NSPanel-F05138?style=flat-square&logo=swift&logoColor=white" alt="Swift" />
-    <img src="https://img.shields.io/badge/Binary-5.8%20MB%20Zero--Python-0EA5E9?style=flat-square" alt="5.8 MB Binary" />
-    <img src="https://img.shields.io/badge/Nextest-58%20Passed-22C55E?style=flat-square" alt="58 Passed" />
+    <img src="https://img.shields.io/badge/Live%20WS%20ASR-292ms%20Gemini%20Live-0EA5E9?style=flat-square" alt="292ms Live WS ASR" />
+    <img src="https://img.shields.io/badge/Nextest-69%20Passed-22C55E?style=flat-square" alt="69 Passed" />
     <img src="https://img.shields.io/badge/Cargo%20Audit-0%20Advisories-22C55E?style=flat-square" alt="0 Advisories" />
   </p>
 </div>
@@ -29,11 +29,11 @@
 
 Rikugan은 확률적 모델 생성과 결정론적 Rust/Swift 가드레일을 엄격히 분리해 이 세 가지 실패를 통제합니다.
 
-1. **순수 Rust + Swift 네이티브 번들 (제로-Python, 전체 앱 7.9 MB)**: `/Applications/Rikugan.app` 내부에 서명된 `arm64` Mach-O 바이너리 4개(`rikugan-core` 5.8 MB, `RikuganHUD` 1.2 MB, `Rikugan` 698 KB, `RikuganAudio` 181 KB)만 포함합니다. Python, `uv`, `.venv`, OpenSSL 설치가 전혀 필요 없습니다.
-2. **로컬 MLX/Whisper 제거 → Gemini Native Audio (`gemini-3.6-flash`)**: 16kHz PCM16 WAV를 **8.6 µs** 만에 인코딩해 프로젝트 고유명사 어휘 힌트(`vocabulary_hints`)와 함께 `gemini-3.6-flash`(`thinkingBudget: 0`)로 전송합니다. 로컬 VRAM 점유 0으로 전문 용어 인식률을 높였습니다.
-3. **4계층 자가 정리 컨텍스트 하네스 (`L0–L3`)**: 개인 `.md`, `.txt`, `.pdf` 문서를 `--context <dir>`에 넣기만 하면 `L0_profile`, `L1_projects`, `L2_company`, `L3_memory`로 자동 분류합니다. 코드에 개인·회사 정보를 하드코딩하지 않고 **Active Topic Lock(주제 고정)**과 **Entity Boundary Guard(엔티티 경계 보호)**를 동적 생성하며, `notify` 파일 워처로 편집 시 즉시 핫 리로드합니다.
-4. **5병렬 `tokio::join!` 생성 + 무변동(Zero-Churn) 불변성**: 단일 HTTP/2(`rustls`) 커넥션 풀 위에서 `QUICK || YES || NO || ASK || NEXT Q→A`를 병렬 생성하고, 선택적 2단계 `gemini-4-neon` 정제는 `AbortHandle` 취소 가드로 제어해 발화 도중 화면 텍스트가 절대 흔들리지 않습니다.
-5. **OS 레벨 화면공유 비노출 검증**: 네이티브 Swift `NSPanel`에 `sharingType = .none`을 적용하고, 동봉된 `CaptureCheck`(ScreenCaptureKit) 바이너리로 Zoom·Meet·Slack 화면공유 시 비노출을 직접 검증합니다.
+1. **순수 Rust + Swift 네이티브 번들 (제로-Python)**: `/Applications/Rikugan.app` 내부에 서명된 `arm64` Mach-O 바이너리 4개(`rikugan-core`, `RikuganHUD`, `Rikugan`, `RikuganAudio`)만 포함합니다. Python, `uv`, `.venv`, OpenSSL 설치가 전혀 필요 없습니다.
+2. **상시 Live WebSocket STT (`gemini-3.5-transcribe-live`, 실측 292 ms)**: `tokio-tungstenite` + `rustls`로 VAD 경계에 맞춘 16kHz PCM16 프레임을 `BidiGenerateContent` WebSocket(`verbatim` 모드, 턴별 소유권 분리)으로 실시간 스트리밍하고, 20초 무음 시 선제 종료(120초 `WS 1008` 끊김 방지)하며, 단절 시 단발 `gemini-3.6-flash`로 자동 페일오버합니다. 명시적 `--asr openai-live`(`gpt-live-transcribe`, 24kHz 리샘플링)도 지원합니다.
+3. **즉시 `NEXT Q → A` 캐시 히트 + MOSS-Live 1.1 턴 제어 + 텔레프롬프터 HUD**: 이전 턴에 예측한 꼬리질문이 나오면 ASR 직후 `< 1 ms` 캐시 조회로 사전 답변 `NEXT A`를 즉시 표시·스테이징하고, 생각 멈춤(`uh...`, `let me think...`) 및 패널 간 교차 발화에서 오발화를 차단하며, HUD에서 수치 앵커 강조와 **35초 장황화 경고 배너**를 표시합니다.
+4. **옵트인 윈도우 비전(`--vision`) · 동시통역 이어폰(`--ear-translate`) · `rikugan debrief` 자동 회고**: 0.5fps 변경 감지(diff > 5%) ScreenCaptureKit JPEG(`--app` 대상 창 우선 스코핑)로 화이트보드·CoderPad를 접지하고, 바지인 시 즉시 중단되는 `gemini-4-live-translate` 한국어 동시통역과, 실제 지원자 발화를 컨텍스트 수치와 대조 채점해 다음 세션 `L3_memory`에 자동 로드하는 `rikugan debrief`를 제공합니다.
+5. **4계층 자가 정리 컨텍스트 하네스(`L0–L3`) & OS 레벨 비노출 검증**: `--context <dir>`의 `.md`/`.txt`/`.pdf` 문서를 자동 분류해 **Active Topic Lock**·**Entity Boundary Guard**를 동적 생성(`notify` 핫 리로드)하고, `NSWindow.sharingType = .none` + `CaptureCheck`로 화면공유 비노출을 검증합니다.
 
 ---
 
@@ -69,7 +69,8 @@ Rikugan은 확률적 모델 생성과 결정론적 Rust/Swift 가드레일을 �
 | **스트리밍 부분 JSON 카드 파서** | **0.494 µs/op** | `n = 10,000` | 점진적 JSON 복구 + 대시/외래어 필터 |
 | **BM25 컨텍스트 검색 (`sample_resume.md`, Top 3)** | **0.739 µs/op** | `n = 10,000` | 인메모리 TF/IDF + 정량 지표 부스터 |
 | **1초 16kHz PCM16 RIFF WAV 인코딩** | **8.639 µs/op** | `n = 1,000` | 단일 사전 할당 `Vec<u8>` (44바이트 헤더 + PCM16) |
-| **릴리스 바이너리 크기 (`rikugan-core`)** | **5.8 MB** | Mach-O `arm64` | 정적 `rustls`, 제로 Python, `unsafe_code = "forbid"` |
+| **Live WebSocket STT (`gemini-3.5-transcribe-live`)** | **292.0 ms** | 실측 E2E | 상시 `BidiGenerateContent` WS + VAD `audioStreamEnd` |
+| **EOT → 첫 답변 도달 (`5x-parallel`)** | **890.1 ms** (`NEXT-HIT` 캐시 조회 `< 1 ms`) | 실측 E2E | `QUICK \|\| YES \|\| NO \|\| ASK \|\| NEXT Q→A` 동시 생성 |
 
 ---
 
@@ -206,11 +207,23 @@ export GEMINI_API_KEY="your-key-here"
 ```
 
 - Google Meet·브라우저 통화·유튜브 등 전체 시스템 음성을 캡처하려면 `--app all`을 사용합니다.
+- `--asr gemini-live|gemini-audio|openai-live`로 상시 Gemini Live WebSocket(기본, 292 ms), 단발 `gemini-3.6-flash`, OpenAI `gpt-live-transcribe` 중 선택합니다.
+- 화이트보드·CoderPad·슬라이드 화면 접지를 켜려면 `--vision`을 추가합니다.
+- `gemini-4-live-translate` 기반 한국어 동시통역 이어폰 출력을 켜려면 `--ear-translate`를 추가합니다.
 - 한국어 미팅(KO→EN 자막)은 `--asr-lang ko`를 지정합니다.
 - `PIN`(수동 전환) 대신 턴마다 자동 카드 전환을 원하면 `--auto-reveal`을 추가합니다.
 - 개인 이어폰 발음 가이드(Ear-TTS)를 끄려면 `--no-ear-tts`를 추가합니다.
 
-### 4. WAV 오프라인 리플레이 및 레이턴시 측정
+### 4. 면접 종료 후 4축 루브릭 자동 채점 & `L3_memory` 누적
+
+```bash
+./target/release/rikugan debrief ./local/live-sessions/live-YYYYMMDD-HHMMSS \
+  --context ./my-context
+```
+
+저장된 세션을 4축 합격 루브릭(**두괄식 명확성**, **단일 프로젝트 고정**, **검증된 정량 수치**, **문장 간결성·발음 안정성**)으로 채점해 `debrief_rubric.md`를 생성하고 `<context>/.rikugan-memory/debrief_coaching.md`(`L3_memory`)에 다음 면접 코칭 규칙을 영속화합니다.
+
+### 5. WAV 오프라인 리플레이 및 레이턴시 측정
 
 ```bash
 ./target/release/rikugan replay sample_16k_mono.wav \
@@ -251,7 +264,7 @@ export GEMINI_API_KEY="your-key-here"
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 
-# 2. 전체 테스트 스위트 (58개: VAD, 4계층 ContextHarness, wiremock Gemini HTTP/SSE, CLI, 프로토콜 패리티)
+# 2. 전체 테스트 스위트 (69개: 멀티턴 Live WS STT/OpenAI 24kHz/Translate 모킹, Vision JPEG, Debrief L3 왕복, VAD, ContextHarness, Wiremock HTTP/SSE, CLI, 패리티)
 cargo nextest run --workspace
 
 # 3. 공급망 라이선스 및 취약점 감사

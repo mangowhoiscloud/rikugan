@@ -5,6 +5,7 @@ use rikugan_core::{
     benchmarks::{bench_local, bench_local_text},
     config::{FLASH, HAIKU, NEON, RikuganConfig},
     context_harvester::ContextHarvester,
+    debrief::{format_debrief_markdown, run_debrief},
     pipeline::{ReplayOptions, RikuganPipeline, native_binary},
 };
 use serde_json::json;
@@ -32,6 +33,8 @@ enum Commands {
     Replay(Replay),
     /// Rehearse interview rounds without audio capture.
     Practice(Practice),
+    /// Score a saved meeting session across the 4 passing-grade rubric axes and persist L3 coaching memory.
+    Debrief(DebriefArgs),
     /// Classify local documents and inspect indexed context.
     #[command(subcommand)]
     Context(ContextCmd),
@@ -95,13 +98,18 @@ struct Common {
     auth: AuthOptions,
     #[arg(long, help = "Resume/context file or directory (repeatable)")]
     context: Vec<PathBuf>,
-    #[arg(long,value_parser=["gemini-audio"],help="ASR backend (default: gemini-audio)")]
+    #[arg(long,value_parser=["gemini-live", "gemini-audio", "openai-live"],help="ASR backend (default: gemini-live persistent WebSocket with unary failover)")]
     asr: Option<String>,
     #[arg(
         long,
-        help = "Gemini native audio ASR model (default: gemini-3.6-flash)"
+        help = "Unary fallback Gemini native audio ASR model (default: gemini-3.6-flash)"
     )]
     asr_model: Option<String>,
+    #[arg(
+        long,
+        help = "Live WebSocket streaming transcription model (default: gemini-3.5-transcribe-live)"
+    )]
+    live_transcribe_model: Option<String>,
     #[arg(long,value_parser=["en", "ko", "auto"],help="Spoken input language for ASR (default: en; use ko for Korean meetings)")]
     asr_lang: Option<String>,
     #[arg(long,value_parser=["gemini", "anthropic"],help="Answer provider (default: gemini)")]
@@ -168,6 +176,41 @@ struct Run {
         help = "Allow screen recorders (e.g. OBS) to see the HUD during demo recordings"
     )]
     allow_capture: bool,
+    #[arg(
+        long,
+        help = "Opt-in 0.5fps change-diff screen/whiteboard vision grounding (sends JPEG keyframes to AnswerEngine)"
+    )]
+    vision: bool,
+    #[arg(
+        long,
+        help = "Opt-in simultaneous ear translation via gemini-4-live-translate WebSocket"
+    )]
+    ear_translate: bool,
+    #[arg(
+        long,
+        default_value = "ko",
+        help = "Target language code for --ear-translate (default: ko)"
+    )]
+    ear_translate_target: String,
+}
+#[derive(Args)]
+struct DebriefArgs {
+    #[arg(
+        help = "Saved session directory (containing records.json / meeting_report.md) or JSON/JSONL file"
+    )]
+    session: PathBuf,
+    #[arg(
+        long,
+        help = "Resume/context directory (writes coaching rules to .rikugan-memory/debrief_coaching.md)"
+    )]
+    context: Vec<PathBuf>,
+    #[arg(
+        long,
+        help = "Include AI-generated rehearsal cards when no candidate speech is present"
+    )]
+    include_generated: bool,
+    #[arg(long, help = "Emit machine-readable JSON instead of Markdown")]
+    json: bool,
 }
 #[derive(Args)]
 struct Replay {
@@ -285,6 +328,9 @@ impl Common {
         if let Some(v) = self.asr_model {
             c.asr_model = v
         }
+        if let Some(v) = self.live_transcribe_model {
+            c.live_transcribe_model = v
+        }
         if let Some(v) = self.asr_lang {
             c.asr_language = v
         }
@@ -349,9 +395,11 @@ fn classify(paths: Vec<PathBuf>, as_json: bool) -> Result<()> {
 fn status(c: &RikuganConfig) -> Result<()> {
     println!(
         "{}",
-        serde_json::to_string_pretty(
-            &json!({"google":c.google_auth.redacted_summary(),"anthropic":c.anthropic_auth.redacted_summary()})
-        )?
+        serde_json::to_string_pretty(&json!({
+            "google": c.google_auth.redacted_summary(),
+            "anthropic": c.anthropic_auth.redacted_summary(),
+            "openai": c.openai_auth.redacted_summary()
+        }))?
     );
     Ok(())
 }
@@ -463,7 +511,32 @@ async fn main() -> Result<()> {
             cfg.ear_tts_voice = args.ear_voice;
             cfg.save_dir = args.save_dir;
             cfg.allow_capture = args.allow_capture;
+            cfg.vision_enabled = args.vision;
+            cfg.ear_translate_enabled = args.ear_translate;
+            cfg.ear_translate_target = args.ear_translate_target;
             pipeline(cfg)?.run_live(args.speaker.as_deref()).await?;
+        }
+        Commands::Debrief(args) => {
+            let (report, rubric_path, memory_path) =
+                run_debrief(&args.session, &args.context, args.include_generated)?;
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "report": report,
+                        "rubric_path": rubric_path,
+                        "memory_path": memory_path,
+                    }))?
+                );
+            } else {
+                print!("{}", format_debrief_markdown(&report));
+                if let Some(p) = rubric_path {
+                    println!("Saved rubric: {}", p.display());
+                }
+                if let Some(p) = memory_path {
+                    println!("Saved L3_memory coaching: {}", p.display());
+                }
+            }
         }
         Commands::Replay(args) => {
             let mut pipe = pipeline(args.common.config().await)?;
@@ -556,8 +629,32 @@ mod tests {
     #[test]
     fn parse_run_and_replay() {
         for args in [
-            &["run", "--auto-reveal", "--no-refine", "--no-ear-tts"][..],
-            &["replay", "clip.wav", "--fast", "--speed", "1.5"],
+            &[
+                "run",
+                "--auto-reveal",
+                "--no-refine",
+                "--no-ear-tts",
+                "--vision",
+                "--ear-translate",
+                "--asr",
+                "gemini-live",
+            ][..],
+            &[
+                "replay",
+                "clip.wav",
+                "--fast",
+                "--speed",
+                "1.5",
+                "--asr",
+                "gemini-audio",
+            ],
+            &[
+                "debrief",
+                "session_dir",
+                "--context",
+                "tests/fixtures",
+                "--json",
+            ],
         ] {
             assert!(
                 Cli::try_parse_from(std::iter::once("rikugan").chain(args.iter().copied())).is_ok()

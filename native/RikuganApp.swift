@@ -339,7 +339,7 @@ private final class RikuganSessionController: ObservableObject {
                 "--backend", "tap",
                 "--app", "us.zoom.xos",
                 "--context", contextPath,
-                "--asr", "gemini-audio",
+                "--asr", "gemini-live",
                 "--asr-model", "gemini-3.6-flash",
                 "--translate-provider", "gemini",
                 "--translate-model", "gemini-3.6-flash",

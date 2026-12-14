@@ -209,5 +209,30 @@ pub(crate) fn generation(model: &str, max: u32, temp: f32) -> Value {
     v
 }
 pub(crate) fn payload(system: &str, user: &str, config: Value) -> Value {
-    json!({"systemInstruction":{"parts":[{"text":system}]},"contents":[{"role":"user","parts":[{"text":user}]}],"generationConfig":config})
+    payload_with_image(system, user, None, config)
+}
+
+pub(crate) fn payload_with_image(
+    system: &str,
+    user: &str,
+    image_jpeg: Option<&[u8]>,
+    config: Value,
+) -> Value {
+    let mut parts = vec![json!({"text": user})];
+    if let Some(jpeg) = image_jpeg
+        && !jpeg.is_empty()
+    {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        parts.push(json!({
+            "inlineData": {
+                "mimeType": "image/jpeg",
+                "data": STANDARD.encode(jpeg)
+            }
+        }));
+    }
+    json!({
+        "systemInstruction": {"parts": [{"text": system}]},
+        "contents": [{"role": "user", "parts": parts}],
+        "generationConfig": config
+    })
 }

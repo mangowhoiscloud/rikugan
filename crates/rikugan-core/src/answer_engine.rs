@@ -8,7 +8,7 @@ use crate::{
     config::{FLASH, HAIKU, RikuganConfig},
     context_harvester::{ContextHarvester, HotContext, tokenize},
     elapsed_ms,
-    http_client::{HttpClient, generation, payload},
+    http_client::{HttpClient, generation, payload, payload_with_image},
     prompt_injector::*,
     protocol::{ParsedAnswer, RecommendedBranch, parse_speak_first},
     tail,
@@ -20,10 +20,34 @@ use tokio::{sync::watch, task::AbortHandle};
 use tokio_util::task::AbortOnDropHandle;
 
 pub fn is_answerable_turn(s: &str) -> bool {
-    s.split_whitespace().nth(3).is_some() && !CHITCHAT.is_match(s.trim())
+    s.split_whitespace().nth(3).is_some()
+        && !CHITCHAT.is_match(s.trim())
+        && !is_thinking_pause_or_backchannel(s)
 }
 pub fn is_speculative_candidate(s: &str) -> bool {
-    s.split_whitespace().nth(5).is_some() && QUESTION_CUE.is_match(s)
+    s.split_whitespace().nth(5).is_some()
+        && QUESTION_CUE.is_match(s)
+        && !is_thinking_pause_or_backchannel(s)
+}
+
+/// Checks whether the current interviewer utterance matches the previous turn's
+/// predicted `next_q` with >=65% lexical overlap (rejecting polarity/pivot cues).
+pub fn match_predicted_next_q(prev_next_q: &str, current_q: &str) -> bool {
+    let low = current_q.to_ascii_lowercase();
+    if ["instead", "except", "not ", "never", "without", "actually"]
+        .iter()
+        .any(|p| low.contains(p) && !prev_next_q.to_ascii_lowercase().contains(p))
+    {
+        return false;
+    }
+    let a: HashSet<_> = tokenize(prev_next_q).into_iter().collect();
+    let b: HashSet<_> = tokenize(current_q).into_iter().collect();
+    if a.len() < 3 || b.len() < 3 {
+        return false;
+    }
+    let overlap = a.intersection(&b).count();
+    let denom = a.len().min(b.len());
+    overlap * 100 >= denom * 65 && overlap * 100 >= b.len() * 50
 }
 pub fn speculative_matches_final(spec: &str, question: &str) -> bool {
     let tail = question
@@ -59,6 +83,7 @@ pub struct AnswerInput<'a> {
     pub speaker: &'a str,
     pub context: &'a ContextHarvester,
     pub force_card: bool,
+    pub vision_jpeg: Option<&'a [u8]>,
 }
 type Task = AbortOnDropHandle<Result<AnswerResult>>;
 struct Slot {
@@ -165,10 +190,11 @@ impl AnswerEngine {
             speaker,
             context,
             force_card,
+            vision_jpeg,
         } = *input;
         let lock = detect_active_project(turns, q, &context.harness);
         let stage = detect_interview_stage(turns, q, lock.as_ref());
-        let message = build_structured_answer_user_message(
+        let mut message = build_structured_answer_user_message(
             q,
             hot,
             turns,
@@ -177,6 +203,9 @@ impl AnswerEngine {
             &self.recent_openers,
             &context.harness,
         );
+        if vision_jpeg.is_some() {
+            message.push_str("\n\n[LIVE SCREEN / WHITEBOARD FRAME ATTACHED]\nInspect the attached image of the active whiteboard, code editor, or slide deck and reference exact visible symbols, architecture blocks, or constraints where relevant.");
+        }
         let banned = if self.recent_openers.is_empty() {
             "Got it, Honestly".into()
         } else {
@@ -200,6 +229,7 @@ impl AnswerEngine {
             stage,
             message,
             short,
+            vision_jpeg: vision_jpeg.map(|b| Arc::new(b.to_vec())),
         });
         let (tx, updates) = watch::channel(None);
         let spawn = |model: String, tx: Option<watch::Sender<_>>, deep: bool| {
@@ -313,6 +343,7 @@ struct Request {
     stage: InterviewStage,
     message: String,
     short: String,
+    vision_jpeg: Option<Arc<Vec<u8>>>,
 }
 type Updates = watch::Sender<Option<ParsedAnswer>>;
 impl Request {
@@ -355,17 +386,28 @@ impl Request {
         google: bool,
         fallback: bool,
     ) -> Result<AnswerResult> {
+        let img = self.vision_jpeg.as_deref().map(Vec::as_slice);
         let (auth, body, provider) = if google {
             (
                 &self.cfg.google_auth,
-                payload(
+                payload_with_image(
                     &format!("{}\n\n{}", self.system, self.facts),
                     &self.message,
+                    img,
                     generation(model, 1800, 0.2),
                 ),
                 "gemini",
             )
         } else {
+            let user_content = if let Some(jpeg) = img {
+                use base64::{Engine, engine::general_purpose::STANDARD};
+                json!([
+                    {"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":STANDARD.encode(jpeg)}},
+                    {"type":"text","text":self.message}
+                ])
+            } else {
+                json!(self.message)
+            };
             (
                 &self.cfg.anthropic_auth,
                 json!({
@@ -375,7 +417,7 @@ impl Request {
                         {"type":"text","text":self.system},
                         {"type":"text","text":self.facts,"cache_control":{"type":"ephemeral"}}
                     ],
-                    "messages":[{"role":"user","content":self.message}]
+                    "messages":[{"role":"user","content":user_content}]
                 }),
                 "anthropic",
             )
@@ -459,23 +501,30 @@ Output compact JSON ONLY: {{"text":"<1 warm natural spoken English question <=15
 {full_sys_facts}
 Output compact JSON ONLY: {{"next_q":"<most likely next interviewer follow-up <=16 words>","next_q_ko":"<예상 꼬리질문 한국어>","next_a":"<1 crisp spoken English answer <=18 words>","next_a_ko":"<예상 답변 한국어 뜻 (해요체)>"}}"#
         );
-        let call = async |system: String, user: &str, max: u32| -> Result<ParsedAnswer> {
+        let img = self.vision_jpeg.as_deref().map(Vec::as_slice);
+        let call = async |system: String,
+                          user: &str,
+                          max: u32,
+                          attach_img: bool|
+               -> Result<ParsedAnswer> {
             let mut cfg = generation(model, max, 0.25);
             cfg["responseMimeType"] = json!("application/json");
+            let req_body = if attach_img {
+                payload_with_image(&system, user, img, cfg)
+            } else {
+                payload(&system, user, cfg)
+            };
             let text = self
                 .client
-                .generate(
-                    &self.cfg.google_auth,
-                    model,
-                    payload(&system, user, cfg),
-                    35,
-                )
+                .generate(&self.cfg.google_auth, model, req_body, 35)
                 .await?;
             ensure!(!text.trim().is_empty(), "Empty answer branch");
             Ok(parse_speak_first(&text))
         };
         let quick = async {
-            let mut p = call(quick_sys, &self.short, 120).await.unwrap_or_default();
+            let mut p = call(quick_sys, &self.short, 120, false)
+                .await
+                .unwrap_or_default();
             if p.quick.is_empty() {
                 p.quick = p.say.clone();
                 p.quick_ko = p.say_ko.clone()
@@ -490,10 +539,10 @@ Output compact JSON ONLY: {{"next_q":"<most likely next interviewer follow-up <=
         };
         let ((quick, first), yes, no, ask, next) = tokio::join!(
             quick,
-            call(yes_sys, &self.message, 300),
-            call(no_sys, &self.message, 240),
-            call(ask_sys, &self.short, 150),
-            call(next_sys, &self.short, 240)
+            call(yes_sys, &self.message, 300, true),
+            call(no_sys, &self.message, 240, true),
+            call(ask_sys, &self.short, 150, true),
+            call(next_sys, &self.short, 240, true)
         );
         if no.is_err()
             && ask.is_err()
