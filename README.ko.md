@@ -130,7 +130,8 @@ Rikugan 소스 코드에는 **특정 개인의 이력서나 회사 정보가 전
 ### 1. 요구 사항
 - **macOS 14.2+** (Apple Silicon, CoreAudio Process Tap은 macOS 14.2 이상 지원)
 - **Rust stable 툴체인** (`cargo`, `rustc`) 및 **Xcode Command Line Tools** (`swiftc`)
-- **Google Gemini 인증** (Google OAuth ADC, macOS Keychain, 또는 `GEMINI_API_KEY`)
+- **Google Gemini 인증** (완전 단독 제로-Python 구동을 위한 macOS Keychain / `GEMINI_API_KEY`, 또는 선택적 `gcloud` OAuth ADC)
+- **PDF 인덱싱(선택)**: `.pdf` 이력서 사용 시 `brew install poppler`(`pdftotext`) 권장 (`.md`/`.txt`는 외부 도구 불필요)
 
 ### 2. Rust + Swift 네이티브 빌드 및 단독 `.app` 설치
 
@@ -228,15 +229,16 @@ export GEMINI_API_KEY="your-key-here"
 | `⌃⌥ H` | HUD 즉시 숨기기 / 표시 |
 | `⌃⌥ T` | 클릭 통과(스텔스) 모드 전환 |
 | `⌃⌥ M` | 컴팩트 바 ↔ 전체 패널 전환 |
-| `⌃⌥ ↵` | 대기 중인 다음 답변 카드 즉시 표시 (또는 수동 생성) |
-| `⌃⌥ N` | `PIN`(수동 확정) ↔ `AUTO`(자동 전환) 모드 토글 |
+| `⌃⌥ ↵` | 답변 카드 즉시 생성 / 표시 |
+| `⌃⌥ N` | 대기 중인 다음 답변 카드 즉시 표시 |
+| `⌃⌥ A` | `PIN`(수동 확정) ↔ `AUTO`(자동 전환) 모드 토글 |
+| `⌃⌥ V` | Ear-TTS 오디오 켜기 / 끄기 |
 | `⌃⌥ 0` | `QUICK` 오프너 발음 Ear-TTS 재생 |
 | `⌃⌥ 1` | `YES` 답변 발음 Ear-TTS 재생 |
 | `⌃⌥ 2` | `NO` 트레이드오프 답변 발음 Ear-TTS 재생 |
 | `⌃⌥ 3` | `ASK` 역질문 발음 Ear-TTS 재생 |
 | `⌃⌥ 4` | 예상 꼬리질문 사전 답변(`NEXT A`) 발음 Ear-TTS 재생 |
 | `⌃⌥ R` | 현재 메인 답변 다시 듣기 |
-| `⌃⌥ A` | Ear-TTS 오디오 켜기 / 끄기 |
 
 ---
 

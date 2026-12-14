@@ -292,14 +292,11 @@ private final class RikuganSessionController: ObservableObject {
         refreshPreflight()
         guard mode == selectedMode, canStart, let rustBin = preflight.rustBinary else { return }
 
-        cleanupStrayHelpers()
-
         logLines.removeAll()
         reportPath = nil
         reportPreview = ""
         turnCount = 0
         isRunning = true
-        showLogs = true
         phase = .starting
         liveStatusPhrase = mode == .practice
             ? "Rust 4라운드 리허설 HUD를 시작하고 있어요..."
@@ -414,7 +411,6 @@ private final class RikuganSessionController: ObservableObject {
 
     func stopSession() {
         guard let proc = childProcess else {
-            cleanupStrayHelpers()
             isRunning = false
             phase = .stopped
             return
@@ -424,7 +420,8 @@ private final class RikuganSessionController: ObservableObject {
         kill(proc.processIdentifier, SIGTERM)
 
         let pid = proc.processIdentifier
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 8.0) {
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 8.0) { [weak proc] in
+            guard let proc, proc.isRunning else { return }
             if kill(pid, 0) == 0 {
                 kill(pid, SIGKILL)
             }
@@ -441,19 +438,8 @@ private final class RikuganSessionController: ObservableObject {
             let folder = (p as NSString).deletingLastPathComponent
             NSWorkspace.shared.open(URL(fileURLWithPath: folder))
         } else {
-            let folder = mode == .realMeeting ? "local/live-sessions" : "local/live-sim-sessions"
-            let dir = (repoPath as NSString).appendingPathComponent(folder)
+            let dir = (repoPath as NSString).appendingPathComponent("local/live-sessions")
             NSWorkspace.shared.open(URL(fileURLWithPath: dir))
-        }
-    }
-
-    private func cleanupStrayHelpers() {
-        for name in ["RikuganHUD", "RikuganAudio"] {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
-            p.arguments = ["-TERM", "-f", name]
-            try? p.run()
-            p.waitUntilExit()
         }
     }
 
@@ -980,6 +966,7 @@ final class RikuganAppDelegate: NSObject, NSApplicationDelegate {
         win.titleVisibility = .hidden
         win.titlebarAppearsTransparent = true
         win.isMovableByWindowBackground = true
+        win.sharingType = .none
         win.backgroundColor = NSColor(red: 0.067, green: 0.071, blue: 0.082, alpha: 1.0)
         win.contentView = hosting
         win.center()

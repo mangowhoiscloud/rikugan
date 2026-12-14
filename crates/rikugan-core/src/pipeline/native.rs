@@ -107,7 +107,13 @@ impl HudBridge {
                         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line)
                             && let Some(action) = v["action"].as_str()
                         {
-                            action_tx.send(action.into()).await?;
+                            if matches!(action, "hover_enter" | "hover_leave") {
+                                let _ = action_tx.try_send(action.into());
+                            } else if action_tx.try_send(action.into()).is_err()
+                                && action_tx.send(action.into()).await.is_err()
+                            {
+                                break;
+                            }
                         }
                     }
                     item = rx.recv() => {

@@ -22,11 +22,9 @@ if [[ "${1:-}" == --core-only ]]; then
 fi
 
 echo "Building RikuganAudio (CoreAudio Process Tap + SCK + Hardware AEC)..."
-# Use the app's namespace for the transient aggregate device UID in the compiled helper.
-sed -E 's/(let aggUID = ")[[:alnum:].-]+\.rikugan\.tap\./\1app.rikugan.tap./' "$ROOT/AudioCapture.swift" |
 swiftc -O -parse-as-library \
   -framework AppKit -framework AVFoundation -framework CoreAudio -framework CoreGraphics -framework CoreMedia -framework ScreenCaptureKit \
-  - -o "$OUT/RikuganAudio"
+  "$ROOT/AudioCapture.swift" -o "$OUT/RikuganAudio"
 
 echo "Building RikuganHUD (Fixed-bounds sharingType=none NSPanel)..."
 swiftc -O -parse-as-library \

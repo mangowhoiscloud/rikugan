@@ -83,6 +83,12 @@ fn seconds(s: &str) -> Result<f64, String> {
         .filter(|n| n.is_finite() && (0.0..=86400000.).contains(n))
         .ok_or_else(|| "expected a non-negative finite duration".into())
 }
+fn positive_speed(s: &str) -> Result<f64, String> {
+    s.parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite() && *n > 0.0 && *n <= 10.0)
+        .ok_or_else(|| "expected a finite speed in (0, 10]".into())
+}
 #[derive(Args)]
 struct Common {
     #[command(flatten)]
@@ -173,6 +179,7 @@ struct Replay {
     max_seconds: Option<f64>,
     #[arg(
         long,
+        value_parser = positive_speed,
         default_value = "1.0",
         help = "Replay pacing speed (1.0 = realtime)"
     )]
@@ -430,7 +437,7 @@ async fn doctor() -> Result<()> {
 async fn main() -> Result<()> {
     match Cli::parse().command {
         Commands::BenchLocal => {
-            bench()?;
+            ensure!(bench()?, "Local latency above budget");
         }
         Commands::Doctor => doctor().await?,
         Commands::Auth(cmd) => auth(cmd).await?,

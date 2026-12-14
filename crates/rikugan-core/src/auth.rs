@@ -110,8 +110,14 @@ impl AuthCredential {
     }
 }
 
+const KEYCHAIN_SERVICE_PREFIX: &str = "app.rikugan";
+const LEGACY_KEYCHAIN_SERVICE_PREFIX: &str = "ai.mangowhois.rikugan";
+
 fn service(provider: &str) -> String {
-    format!("{}.{provider}", env!("RIKUGAN_KEYCHAIN_SERVICE"))
+    format!("{KEYCHAIN_SERVICE_PREFIX}.{provider}")
+}
+fn legacy_service(provider: &str) -> String {
+    format!("{LEGACY_KEYCHAIN_SERVICE_PREFIX}.{provider}")
 }
 async fn output(program: &str, args: &[&str], secs: u64) -> Option<String> {
     let out = tokio::time::timeout(
@@ -128,12 +134,18 @@ pub async fn read_keychain_secret(provider: &str) -> Option<String> {
     if !cfg!(target_os = "macos") {
         return None;
     }
-    output(
-        "/usr/bin/security",
-        &["find-generic-password", "-s", &service(provider), "-w"],
-        8,
-    )
-    .await
+    for svc in [service(provider), legacy_service(provider)] {
+        if let Some(secret) = output(
+            "/usr/bin/security",
+            &["find-generic-password", "-s", &svc, "-w"],
+            8,
+        )
+        .await
+        {
+            return Some(secret);
+        }
+    }
+    None
 }
 /// Keep -w last so security prompts on the terminal without putting a secret in argv.
 pub async fn save_keychain_secret(provider: &str) -> Result<()> {
@@ -153,12 +165,17 @@ pub async fn save_keychain_secret(provider: &str) -> Result<()> {
     Ok(())
 }
 pub async fn delete_keychain_secret(provider: &str) -> Result<bool> {
-    Ok(Command::new("/usr/bin/security")
-        .args(["delete-generic-password", "-s", &service(provider)])
-        .output()
-        .await?
-        .status
-        .success())
+    let mut removed = false;
+    for svc in [service(provider), legacy_service(provider)] {
+        let ok = Command::new("/usr/bin/security")
+            .args(["delete-generic-password", "-s", &svc])
+            .output()
+            .await?
+            .status
+            .success();
+        removed |= ok;
+    }
+    Ok(removed)
 }
 type Env = HashMap<String, String>;
 fn var<'a>(env: &'a Env, key: &str) -> Option<&'a str> {
@@ -255,8 +272,14 @@ pub async fn resolve_google_auth(
     {
         return c.with_secret("api_key", k, "keychain:rikugan.google");
     }
+    if mode == "auto" {
+        let env_kr = keyring(c.clone(), env, None, "gemini");
+        if env_kr.is_valid() {
+            return env_kr;
+        }
+    }
     if mode != "keychain" {
-        if matches!(mode.as_str(), "oauth" | "adc")
+        if matches!(mode.as_str(), "auto" | "oauth" | "adc")
             && let Some(o) = std::env::home_dir().and_then(|home| cli_oauth(c.clone(), home))
         {
             return o;
