@@ -6,21 +6,40 @@ import SwiftUI
 // Rikugan.app — Standalone macOS Interview Copilot
 
 private enum SessionMode: String, CaseIterable, Identifiable {
-    case zoomPractice = "AI 모의면접"
     case realMeeting = "실전 면접"
+    case practice = "AI 모의면접"
     var id: String { rawValue }
 
     var subtitle: String {
         switch self {
-        case .zoomPractice: return "Zoom 풀듀플렉스 리허설"
         case .realMeeting: return "화면공유 비노출 스텔스 HUD"
+        case .practice: return "4라운드 Rust HUD 리허설"
         }
     }
 
     var iconName: String {
         switch self {
-        case .zoomPractice: return "waveform.and.mic"
         case .realMeeting: return "eye.slash"
+        case .practice: return "waveform.and.mic"
+        }
+    }
+}
+
+private enum PracticeRound: String, CaseIterable, Identifiable {
+    case all = "all"
+    case intro = "intro"
+    case systemDesign = "system-design"
+    case planBuild = "plan-build"
+    case conversational = "conversational"
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .all: return "전체"
+        case .intro: return "Intro"
+        case .systemDesign: return "System Design"
+        case .planBuild: return "Plan & Build"
+        case .conversational: return "Culture Fit"
         }
     }
 }
@@ -94,10 +113,8 @@ private struct PreflightStatus {
     var outputDeviceName: String = "확인 중..."
     var outputSampleRate: Int = 0
     var outputMuted: Bool = false
-    var egoBrowserAvailable: Bool = false
     var rustBinary: URL?
-    var practicePython: URL?
-    var engineReady: Bool { rustBinary != nil || practicePython != nil }
+    var engineReady: Bool { rustBinary != nil }
 }
 
 private enum SystemProbe {
@@ -171,28 +188,12 @@ private enum SystemProbe {
             repo.appendingPathComponent("native/.build/rikugan-core"),
         ].first { fm.isExecutableFile(atPath: $0.path) }
 
-        // Only a legacy development checkout can provide the practice bridge.
-        var practicePython: URL?
-        if rustBinary == nil {
-            let python = repo.appendingPathComponent(".venv/bin/python")
-            if fm.isExecutableFile(atPath: python.path) {
-                practicePython = python
-            }
-        }
-        let egoPaths = [
-            "/usr/local/bin/ego-browser",
-            "/opt/homebrew/bin/ego-browser",
-            (NSHomeDirectory() as NSString).appendingPathComponent(".local/bin/ego-browser"),
-        ]
-        let egoOK = egoPaths.contains { fm.isExecutableFile(atPath: $0) }
         return PreflightStatus(
             zoomRunning: zoomRunning,
             outputDeviceName: outName,
             outputSampleRate: sr,
             outputMuted: muted,
-            egoBrowserAvailable: egoOK,
-            rustBinary: rustBinary,
-            practicePython: practicePython
+            rustBinary: rustBinary
         )
     }
 }
@@ -219,17 +220,16 @@ private enum BrandArt {
 private final class RikuganSessionController: ObservableObject {
     @Published var mode: SessionMode = .realMeeting
     @Published var persona: PersonaPreset = .demo
-    @Published var zoomURL: String = ""
+    @Published var practiceRound: PracticeRound = .all
     @Published var autoReveal: Bool = false
     @Published var earTTSEnabled: Bool = true
     @Published var allowCapture: Bool = false
 
     @Published var preflight = PreflightStatus()
     @Published var phase: ConnectionPhase = .idle
-    @Published var liveStatusPhrase: String = "Zoom 면접을 함께 시작할 준비가 되었어요"
+    @Published var liveStatusPhrase: String = "Rust + Swift 스텔스 HUD가 준비되었어요"
     @Published var isRunning: Bool = false
     @Published var turnCount: Int = 0
-    @Published var bridgeTaps: Int = 0
     @Published var logLines: [String] = []
     @Published var reportPath: String? = nil
     @Published var reportPreview: String = ""
@@ -256,46 +256,18 @@ private final class RikuganSessionController: ObservableObject {
         self.repoPath = resolvedRepo
         self.avatarImage = BrandArt.loadImage(resource: "rikugan_avatar", ext: "jpg", repoPath: resolvedRepo)
 
-        if let saved = UserDefaults.standard.string(forKey: "rikugan.lastZoomURL") {
-            self.zoomURL = saved
-        }
         refreshPreflight()
-        if practiceAvailable { mode = .zoomPractice }
         preflightTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refreshPreflight() }
         }
     }
 
-    var isZoomURLValid: Bool {
-        let trimmed = zoomURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: trimmed), let host = url.host?.lowercased() else { return false }
-        return host.contains("zoom.us") && trimmed.contains("/j/")
-    }
-
-    var practiceAvailable: Bool {
-        preflight.practicePython != nil && FileManager.default.isReadableFile(
-            atPath: (repoPath as NSString).appendingPathComponent("local/zoom_gemini_live.py")
-        )
-    }
-
     var canStart: Bool {
-        guard !isRunning, preflight.engineReady else { return false }
-        switch mode {
-        case .realMeeting: return preflight.rustBinary != nil
-        case .zoomPractice: return practiceAvailable && isZoomURLValid
-        }
+        !isRunning && preflight.rustBinary != nil
     }
 
     func refreshPreflight() {
         preflight = SystemProbe.probe(repoPath: repoPath)
-        if !isRunning && mode == .zoomPractice && !practiceAvailable { mode = .realMeeting }
-    }
-
-    func pasteZoomURLFromClipboard() {
-        if let str = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !str.isEmpty {
-            zoomURL = str
-        }
     }
 
     func playSoundTest() {
@@ -318,29 +290,22 @@ private final class RikuganSessionController: ObservableObject {
     func startSession() {
         let selectedMode = mode
         refreshPreflight()
-        guard mode == selectedMode, canStart else { return }
-        let trimmedURL = zoomURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedURL.isEmpty {
-            UserDefaults.standard.set(trimmedURL, forKey: "rikugan.lastZoomURL")
-        }
-
-        cleanupStrayHelpers()
+        guard mode == selectedMode, canStart, let rustBin = preflight.rustBinary else { return }
 
         logLines.removeAll()
         reportPath = nil
         reportPreview = ""
         turnCount = 0
-        bridgeTaps = 0
         isRunning = true
-        showLogs = true
         phase = .starting
-        liveStatusPhrase = mode == .zoomPractice
-            ? "Rikugan HUD와 Zoom 브리지를 깨우는 중이에요..."
+        liveStatusPhrase = mode == .practice
+            ? "Rust 4라운드 리허설 HUD를 시작하고 있어요..."
             : "스텔스 HUD를 준비하고 있어요..."
 
         let repo = URL(fileURLWithPath: repoPath, isDirectory: true)
         let contextPath = (repoPath as NSString).appendingPathComponent(persona.contextSubdir)
         let proc = Process()
+        proc.executableURL = rustBin
         proc.currentDirectoryURL = repo
 
         var env = ProcessInfo.processInfo.environment
@@ -348,24 +313,26 @@ private final class RikuganSessionController: ObservableObject {
         let helpers = SystemProbe.bundledCore.deletingLastPathComponent().path
         env["PATH"] = "\(helpers):\(repoPath)/native/.build:\(extraPath):" + (env["PATH"] ?? "")
 
-        if mode == .zoomPractice {
-            proc.executableURL = preflight.practicePython
-            env["PYTHONUNBUFFERED"] = "1"
+        let keyringPath = ProcessInfo.processInfo.environment["RIKUGAN_KEYRING"] ?? ""
+        if mode == .practice {
             var args = [
-                (repoPath as NSString).appendingPathComponent("local/zoom_gemini_live.py"),
-                "--zoom-url", trimmedURL,
-                "--interviewer-name", persona.interviewerName,
-                "--company", persona.company,
-                "--context-dir", contextPath,
+                "practice",
+                "--round", practiceRound.rawValue,
+                "--context", contextPath,
+                "--speaker", persona.rawValue,
+                "--answer-provider", "gemini",
+                "--fast-model", "gemini-3.6-flash",
+                "--answer-model", "gemini-4-neon",
+                "--linger", "30",
+                "--hud",
             ]
-            if autoReveal { args.append("--auto-reveal") }
-            if !earTTSEnabled { args.append("--no-ear-tts") }
             if allowCapture { args.append("--allow-capture") }
+            if !keyringPath.isEmpty && FileManager.default.fileExists(atPath: keyringPath) {
+                args += ["--keyring", keyringPath]
+            }
             proc.arguments = args
-            appendLog("[Launch] AI 모의면접 시작 · \(persona.rawValue) · \(autoReveal ? "AUTO" : "PIN")")
+            appendLog("[Launch] AI 모의면접 리허설 시작 · \(practiceRound.label) · \(persona.rawValue)")
         } else {
-            proc.executableURL = preflight.rustBinary
-            let keyringPath = ProcessInfo.processInfo.environment["RIKUGAN_KEYRING"] ?? ""
             var args = [
                 "run",
                 "--source", "both",
@@ -428,12 +395,10 @@ private final class RikuganSessionController: ObservableObject {
         }
 
         do {
-            if mode == .realMeeting {
-                try FileManager.default.createDirectory(
-                    at: URL(fileURLWithPath: contextPath, isDirectory: true),
-                    withIntermediateDirectories: true
-                )
-            }
+            try FileManager.default.createDirectory(
+                at: URL(fileURLWithPath: contextPath, isDirectory: true),
+                withIntermediateDirectories: true
+            )
             try proc.run()
             self.childProcess = proc
         } catch {
@@ -446,7 +411,6 @@ private final class RikuganSessionController: ObservableObject {
 
     func stopSession() {
         guard let proc = childProcess else {
-            cleanupStrayHelpers()
             isRunning = false
             phase = .stopped
             return
@@ -456,7 +420,8 @@ private final class RikuganSessionController: ObservableObject {
         kill(proc.processIdentifier, SIGTERM)
 
         let pid = proc.processIdentifier
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 8.0) {
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 8.0) { [weak proc] in
+            guard let proc, proc.isRunning else { return }
             if kill(pid, 0) == 0 {
                 kill(pid, SIGKILL)
             }
@@ -473,19 +438,8 @@ private final class RikuganSessionController: ObservableObject {
             let folder = (p as NSString).deletingLastPathComponent
             NSWorkspace.shared.open(URL(fileURLWithPath: folder))
         } else {
-            let folder = mode == .realMeeting ? "local/live-sessions" : "local/live-sim-sessions"
-            let dir = (repoPath as NSString).appendingPathComponent(folder)
+            let dir = (repoPath as NSString).appendingPathComponent("local/live-sessions")
             NSWorkspace.shared.open(URL(fileURLWithPath: dir))
-        }
-    }
-
-    private func cleanupStrayHelpers() {
-        for name in ["RikuganHUD", "RikuganAudio"] {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
-            p.arguments = ["-TERM", "-f", name]
-            try? p.run()
-            p.waitUntilExit()
         }
     }
 
@@ -504,37 +458,17 @@ private final class RikuganSessionController: ObservableObject {
     private func handleProcessOutputLine(_ line: String) {
         appendLog(line)
 
-        if line.contains("[Audio] ready") {
-            if mode == .realMeeting {
-                phase = .live
-                liveStatusPhrase = "스텔스 HUD가 Zoom 대화를 실시간으로 듣고 있어요"
-            } else {
-                phase = .connectingZoom
-                liveStatusPhrase = "Zoom 회의실에 입장하는 중이에요..."
-            }
-        } else if line.contains("[ZoomBridge ERROR]") || line.contains("오류 - Zoom") {
-            phase = .error
-            liveStatusPhrase = "Zoom 링크가 만료되었어요 (3,001) · 새 링크를 넣어주세요"
-        } else if line.contains("[ZoomBridge] Connected!") {
-            if let taps = extractInt(after: "taps=", in: line) { bridgeTaps = taps }
-            if !line.contains("오류") {
-                phase = .connectingZoom
-                liveStatusPhrase = "Zoom에 입장했어요 · \(persona.interviewerName) 음성을 연결 중이에요..."
-            }
-        } else if line.contains("[GeminiLive] Connected") {
+        if line.contains("[Audio] ready") || line.contains("tap|") {
             phase = .live
-            liveStatusPhrase = "\(persona.interviewerName)와 실시간으로 대화하고 있어요"
-        } else if line.contains("[ZoomBridge stats]") {
-            if let taps = extractInt(after: "taps=", in: line) { bridgeTaps = taps }
+            liveStatusPhrase = "스텔스 HUD가 Zoom 대화를 실시간으로 듣고 있어요"
+        } else if line.contains("── Practice #") {
+            phase = .live
+            turnCount += 1
+            liveStatusPhrase = "모의면접 리허설 진행 중 · Round #\(turnCount)"
         } else if line.contains("── Turn #") {
+            phase = .live
             turnCount += 1
             liveStatusPhrase = "\(persona.interviewerName)의 질문을 정리하고 있어요 · Turn #\(turnCount)"
-        } else if line.contains("[FULL_DUPLEX_REPORT]") {
-            let path = line.replacingOccurrences(of: "[FULL_DUPLEX_REPORT]", with: "").trimmingCharacters(in: .whitespaces)
-            if !path.isEmpty {
-                reportPath = path
-                loadReportPreviewIfPresent()
-            }
         } else if line.contains("Saved session report:") || line.contains("meeting_report.md") {
             if let range = line.range(of: repoPath) {
                 let candidate = String(line[range.lowerBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -707,10 +641,10 @@ private struct RikuganLauncherView: View {
                 text: "\(ctrl.preflight.outputDeviceName) · \(ctrl.preflight.outputSampleRate / 1000)kHz"
             )
 
-            if ctrl.mode == .zoomPractice {
+            if ctrl.mode == .practice {
                 statusTag(
-                    dot: ctrl.isZoomURLValid ? MuseTheme.emerald : MuseTheme.tertiary,
-                    text: ctrl.isZoomURLValid ? "Zoom 링크 확인됨" : "Zoom 링크 대기"
+                    dot: ctrl.preflight.rustBinary != nil ? MuseTheme.emerald : MuseTheme.amber,
+                    text: "Rust 리허설 · \(ctrl.practiceRound.label)"
                 )
             }
 
@@ -736,7 +670,7 @@ private struct RikuganLauncherView: View {
 
     private var modeSelectorRow: some View {
         HStack(spacing: 10) {
-            ForEach(SessionMode.allCases.filter { $0 == .realMeeting || ctrl.practiceAvailable }) { m in
+            ForEach(SessionMode.allCases) { m in
                 let selected = (ctrl.mode == m)
                 Button(action: { if !ctrl.isRunning { ctrl.mode = m } }) {
                     HStack(spacing: 11) {
@@ -821,42 +755,33 @@ private struct RikuganLauncherView: View {
                 }
             }
 
-            if ctrl.mode == .zoomPractice {
+            if ctrl.mode == .practice {
                 VStack(alignment: .leading, spacing: 7) {
-                    Text("Zoom 회의 초대 링크")
+                    Text("리허설 라운드")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(MuseTheme.tertiary)
 
-                    HStack(spacing: 8) {
-                        HStack(spacing: 8) {
-                            Image(systemName: "link")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(ctrl.isZoomURLValid ? MuseTheme.emerald : MuseTheme.tertiary)
-                            TextField("https://us04web.zoom.us/j/...?pwd=...", text: $ctrl.zoomURL)
-                                .textFieldStyle(.plain)
-                                .font(.system(size: 12.5, design: .monospaced))
-                                .foregroundStyle(MuseTheme.text)
-                                .disabled(ctrl.isRunning)
+                    HStack(spacing: 6) {
+                        ForEach(PracticeRound.allCases) { round in
+                            let sel = (ctrl.practiceRound == round)
+                            Button(action: { if !ctrl.isRunning { ctrl.practiceRound = round } }) {
+                                Text(round.label)
+                                    .font(.system(size: 11.5, weight: sel ? .semibold : .regular))
+                                    .foregroundStyle(sel ? MuseTheme.text : MuseTheme.secondary)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 8)
+                                    .background(
+                                        sel ? MuseTheme.surfaceElev : MuseTheme.inputBg,
+                                        in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                            .stroke(sel ? MuseTheme.hairlineStrong : MuseTheme.hairline, lineWidth: 1)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(ctrl.isRunning)
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 9.5)
-                        .background(MuseTheme.inputBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .stroke(ctrl.isZoomURLValid ? MuseTheme.emerald.opacity(0.45) : MuseTheme.hairline, lineWidth: 1)
-                        )
-
-                        Button(action: { ctrl.pasteZoomURLFromClipboard() }) {
-                            Text("붙여넣기")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(MuseTheme.text)
-                                .padding(.horizontal, 13)
-                                .padding(.vertical, 9.5)
-                                .background(MuseTheme.surfaceElev, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(MuseTheme.hairline, lineWidth: 1))
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(ctrl.isRunning)
                     }
                 }
             }
@@ -895,8 +820,8 @@ private struct RikuganLauncherView: View {
                     HStack(spacing: 7) {
                         Image(systemName: "play.fill")
                             .font(.system(size: 11.5))
-                        Text(ctrl.mode == .zoomPractice ? "Zoom 연결 및 리허설 시작" :
-                            (ctrl.preflight.rustBinary == nil ? "Rust 엔진을 먼저 빌드해 주세요" : "실전 스텔스 HUD 시작"))
+                        Text(ctrl.preflight.rustBinary == nil ? "Rust 엔진을 먼저 빌드해 주세요" :
+                            (ctrl.mode == .practice ? "AI 모의면접 HUD 시작" : "실전 스텔스 HUD 시작"))
                             .font(.system(size: 13.5, weight: .semibold))
                     }
                     .foregroundStyle(ctrl.canStart ? MuseTheme.canvas : MuseTheme.tertiary)
@@ -1041,6 +966,7 @@ final class RikuganAppDelegate: NSObject, NSApplicationDelegate {
         win.titleVisibility = .hidden
         win.titlebarAppearsTransparent = true
         win.isMovableByWindowBackground = true
+        win.sharingType = .none
         win.backgroundColor = NSColor(red: 0.067, green: 0.071, blue: 0.082, alpha: 1.0)
         win.contentView = hosting
         win.center()

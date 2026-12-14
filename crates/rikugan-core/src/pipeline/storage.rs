@@ -76,7 +76,13 @@ pub fn save_report(
         now.second()
     );
     std::fs::create_dir_all(root)?;
-    let dir = root.join(format!("live-{ts}"));
+    let pid = std::process::id();
+    let mut dir = root.join(format!("live-{ts}-{pid}"));
+    let mut seq = 1u32;
+    while dir.exists() {
+        dir = root.join(format!("live-{ts}-{pid}-{seq}"));
+        seq += 1;
+    }
     std::fs::create_dir(&dir)?;
     atomic_write(
         &dir.join("records.json"),

@@ -364,17 +364,19 @@ impl Engines {
             Ok::<_, anyhow::Error>(Some(ans))
         };
         let (tr, ans) = tokio::join!(translate, answer);
-        let (tr, ans) = match (tr, ans) {
-            (Ok(t), Ok(a)) => (t, a),
-            (Err(e), Ok(Some(a))) => {
+        let tr = match tr {
+            Ok(t) => t,
+            Err(e) => {
                 eprintln!("Translation error: {e}");
-                (None, Some(a))
+                None
             }
-            (Ok(Some(t)), Err(e)) if self.cfg.show_hud => {
+        };
+        let ans = match ans {
+            Ok(a) => a,
+            Err(e) => {
                 eprintln!("Answer error: {e}");
-                (Some(t), None)
+                None
             }
-            (Err(e), _) | (_, Err(e)) => return Err(e),
         };
         Ok(Completed {
             turn,
@@ -564,6 +566,8 @@ impl RikuganPipeline {
                         a.cancel_refinement();
                         a.cancel_speculative()
                     }
+                } else if !self.pull && self.cards.staged_count() > 0 {
+                    let _ = self.reveal(hud);
                 }
                 hud.send(
                     HudUpdate {
@@ -702,6 +706,10 @@ impl RikuganPipeline {
                         });
                     }
                 } else {
+                    if !self.pull && self.cards.staged_count() > 0 {
+                        self.cards.staged.clear();
+                        update.staged_count = Some(0);
+                    }
                     update.commit_card = Some(!quick);
                     update.replace_card = Some(quick);
                     hud.send(update.clone(), true);
@@ -742,13 +750,16 @@ impl RikuganPipeline {
                 r.answer_backend
             );
             self.recent_turns.push(format!("{}: {q}", t.speaker));
+            let stage_label = if p.stage.is_empty() { "LIVE" } else { &p.stage };
             if !p.say.is_empty()
-                && let Err(e) = self
-                    .engines
-                    .index
-                    .borrow()
-                    .harness
-                    .accumulate_memory(&t.speaker, &p.stage, q, &p.say, &c.project, &p.next_q)
+                && let Err(e) = self.engines.index.borrow().harness.accumulate_memory(
+                    &t.speaker,
+                    stage_label,
+                    q,
+                    &p.say,
+                    &c.project,
+                    &p.next_q,
+                )
             {
                 eprintln!("Memory append failed: {e}")
             }
@@ -855,6 +866,9 @@ impl RikuganPipeline {
         let mut deadline = None;
         let mut tick = tokio::time::interval(Duration::from_millis(80));
         let mut actions = self.engines.cfg.show_hud;
+        #[cfg(unix)]
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         loop {
             if working.is_none()
                 && let Some(turn) = queue.pop_front()
@@ -896,8 +910,16 @@ impl RikuganPipeline {
             {
                 break;
             }
+            #[cfg(unix)]
+            let term_sig = async { sigterm.recv().await };
+            #[cfg(not(unix))]
+            let term_sig = std::future::pending::<Option<()>>();
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {
+                    if quitting { break }
+                    quitting = true;
+                }
+                _ = term_sig => {
                     if quitting { break }
                     quitting = true;
                 }
@@ -979,6 +1001,7 @@ impl RikuganPipeline {
         finished.unwrap_or(Ok(()))
     }
     pub async fn practice(&mut self, prompts: &[(String, String)], linger: Duration) -> Result<()> {
+        self.pull = false;
         let mut hud = HudBridge::start(&self.engines.cfg).await?;
         hud.send(
             HudUpdate {

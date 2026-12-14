@@ -524,7 +524,7 @@ private final class DualAudioCapture: NSObject, SCStreamOutput, SCStreamDelegate
         converterLock.unlock()
 
         // Create private aggregate device bound to the process tap
-        let aggUID = "ai.mangowhois.rikugan.tap.\(tapUUID.uuidString)"
+        let aggUID = "app.rikugan.tap.\(tapUUID.uuidString)"
         let tapEntry: [String: Any] = [
             kAudioSubTapUIDKey as String: tapUUID.uuidString,
             kAudioSubTapDriftCompensationKey as String: true,

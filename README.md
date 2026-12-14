@@ -130,7 +130,8 @@ Live edits or newly dropped files trigger instant hot-reload via OS filesystem e
 ### 1. Prerequisites
 - **macOS 14.2+** (Apple Silicon; CoreAudio Process Tap requires macOS 14.2+)
 - **Rust stable toolchain** (`cargo`, `rustc`) & **Xcode Command Line Tools** (`swiftc`)
-- **Google Gemini credentials** (Google OAuth ADC, macOS Keychain, or `GEMINI_API_KEY`)
+- **Google Gemini credentials** (API key in macOS Keychain / `GEMINI_API_KEY` for 100% standalone zero-Python operation, or optional Google OAuth ADC via `gcloud`)
+- **Optional PDF support**: `brew install poppler` (`pdftotext`) for `.pdf` résumé indexing (`.md` and `.txt` require zero external tools)
 
 ### 2. Build Native Rust + Swift Binaries & Standalone `.app`
 
@@ -228,15 +229,16 @@ Available presets: `intro`, `system-design`, `plan-build`, `conversational`, `al
 | `⌃⌥ H` | Hide / show HUD instantly |
 | `⌃⌥ T` | Toggle click-through stealth mode |
 | `⌃⌥ M` | Toggle compact strip vs full panel |
-| `⌃⌥ ↵` | Reveal next staged card (or force-generate card now) |
-| `⌃⌥ N` | Toggle `PIN` (manual lock) vs `AUTO` card switching |
+| `⌃⌥ ↵` | Force-generate / reveal answer card now |
+| `⌃⌥ N` | Reveal next staged card immediately |
+| `⌃⌥ A` | Toggle `PIN` (manual lock) vs `AUTO` card switching |
+| `⌃⌥ V` | Toggle Ear-TTS audio on/off |
 | `⌃⌥ 0` | Privately speak `QUICK` opener via Ear-TTS |
 | `⌃⌥ 1` | Privately speak `YES` answer via Ear-TTS |
 | `⌃⌥ 2` | Privately speak `NO` trade-off answer via Ear-TTS |
 | `⌃⌥ 3` | Privately speak `ASK` question via Ear-TTS |
 | `⌃⌥ 4` | Privately speak predicted `NEXT A` answer via Ear-TTS |
 | `⌃⌥ R` | Replay current primary answer via Ear-TTS |
-| `⌃⌥ A` | Toggle Ear-TTS audio on/off |
 
 ---
 

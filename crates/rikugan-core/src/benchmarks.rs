@@ -25,9 +25,13 @@ pub fn bench_local(fixture: &Path) -> Result<bool> {
         "Missing benchmark fixture {}",
         fixture.display()
     );
+    bench_local_text(&std::fs::read_to_string(fixture)?)
+}
+
+pub fn bench_local_text(fixture_markdown: &str) -> Result<bool> {
     let temp = tempfile::tempdir()?;
     let copy = temp.path().join("sample_resume.md");
-    std::fs::copy(fixture, &copy)?;
+    std::fs::write(&copy, fixture_markdown)?;
     let index = ContextHarvester::from_paths(&[copy]);
     let query = "How did you handle consumer backpressure and p99 latency?";
     ensure!(

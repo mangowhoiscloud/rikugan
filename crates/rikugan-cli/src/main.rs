@@ -2,7 +2,7 @@ use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
 use rikugan_core::{
     auth::*,
-    benchmarks::bench_local,
+    benchmarks::{bench_local, bench_local_text},
     config::{FLASH, HAIKU, NEON, RikuganConfig},
     context_harvester::ContextHarvester,
     pipeline::{ReplayOptions, RikuganPipeline, native_binary},
@@ -82,6 +82,12 @@ fn seconds(s: &str) -> Result<f64, String> {
         .ok()
         .filter(|n| n.is_finite() && (0.0..=86400000.).contains(n))
         .ok_or_else(|| "expected a non-negative finite duration".into())
+}
+fn positive_speed(s: &str) -> Result<f64, String> {
+    s.parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite() && *n > 0.0 && *n <= 10.0)
+        .ok_or_else(|| "expected a finite speed in (0, 10]".into())
 }
 #[derive(Args)]
 struct Common {
@@ -173,6 +179,7 @@ struct Replay {
     max_seconds: Option<f64>,
     #[arg(
         long,
+        value_parser = positive_speed,
         default_value = "1.0",
         help = "Replay pacing speed (1.0 = realtime)"
     )]
@@ -207,6 +214,11 @@ struct Practice {
     question: Vec<String>,
     #[arg(long,value_parser=seconds,default_value="0.0",help="Seconds to keep HUD open after rehearsal finishes")]
     linger: f64,
+    #[arg(
+        long,
+        help = "Allow screen recorders (e.g. OBS) to see the HUD during practice demos"
+    )]
+    allow_capture: bool,
 }
 const ROUNDS: &[(&str, &str, &str)] = &[
     (
@@ -381,17 +393,22 @@ async fn auth(command: Auth) -> Result<()> {
     }
     Ok(())
 }
+const EMBEDDED_BENCH_FIXTURE: &str = include_str!("../../../tests/fixtures/sample_resume.md");
+
 fn bench() -> Result<bool> {
     let path = Path::new("tests/fixtures/sample_resume.md");
     if path.is_file() {
         return bench_local(path);
     }
-    let exe = std::env::current_exe()?;
-    let root = exe
-        .ancestors()
-        .nth(3)
-        .context("No workspace fixture directory")?;
-    bench_local(&root.join(path))
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(root) = exe.ancestors().nth(3)
+    {
+        let candidate = root.join(path);
+        if candidate.is_file() {
+            return bench_local(&candidate);
+        }
+    }
+    bench_local_text(EMBEDDED_BENCH_FIXTURE)
 }
 async fn doctor() -> Result<()> {
     println!("Platform {}", std::env::consts::OS);
@@ -420,7 +437,7 @@ async fn doctor() -> Result<()> {
 async fn main() -> Result<()> {
     match Cli::parse().command {
         Commands::BenchLocal => {
-            bench()?;
+            ensure!(bench()?, "Local latency above budget");
         }
         Commands::Doctor => doctor().await?,
         Commands::Auth(cmd) => auth(cmd).await?,
@@ -484,7 +501,9 @@ async fn main() -> Result<()> {
                     .map(|q| (args.speaker.clone(), q))
                     .collect()
             };
-            pipeline(args.common.config().await)?
+            let mut cfg = args.common.config().await;
+            cfg.allow_capture = args.allow_capture;
+            pipeline(cfg)?
                 .practice(&prompts, Duration::from_secs_f64(args.linger))
                 .await?;
         }
