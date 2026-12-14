@@ -51,6 +51,7 @@ struct AnswerCard: Identifiable, Equatable {
     var nextAKo: String
     var tierBadge: String
     var latencyMs: Int?
+    var nextHit: Bool = false
 }
 
 struct HUDState: Decodable {
@@ -94,6 +95,10 @@ struct HUDState: Decodable {
     var earAudioEnabled: Bool?
     var pullMode: Bool?
     var stagedCount: Int?
+    var coachingBanner: String?
+    var nextHit: Bool?
+    var visionActive: Bool?
+    var earTranslateActive: Bool?
 }
 
 final class HUDStore: ObservableObject {
@@ -117,6 +122,9 @@ final class HUDStore: ObservableObject {
     @Published var pullMode: Bool = true
     @Published var stagedCount: Int = 0
     @Published var interviewStage: String = ""
+    @Published var coachingBanner: String = ""
+    @Published var visionActive: Bool = false
+    @Published var earTranslateActive: Bool = false
 
     private var nextTranscriptId: Int = 1
     private var nextCardId: Int = 1
@@ -161,6 +169,9 @@ final class HUDStore: ObservableObject {
         if let v = next.pullMode, v != pullMode { pullMode = v }
         if let v = next.stagedCount, v != stagedCount { stagedCount = v }
         if let v = next.interviewStage, !v.isEmpty, v != interviewStage { interviewStage = v }
+        if let v = next.coachingBanner, v != coachingBanner { coachingBanner = v }
+        if let v = next.visionActive, v != visionActive { visionActive = v }
+        if let v = next.earTranslateActive, v != earTranslateActive { earTranslateActive = v }
 
         if let item = next.appendTranscript, item.role != "me" {
             let entry = TranscriptEntry(
@@ -249,7 +260,8 @@ final class HUDStore: ObservableObject {
                     nextA: next.answerNextA ?? "",
                     nextAKo: next.answerNextAKo ?? "",
                     tierBadge: next.tierBadge ?? "FAST",
-                    latencyMs: next.latencyMs
+                    latencyMs: next.latencyMs,
+                    nextHit: next.nextHit ?? false
                 )
                 nextCardId += 1
                 cards.append(card)
@@ -359,6 +371,37 @@ struct SixEyesGlyph: View {
     }
 }
 
+private func teleprompterAttributedText(_ text: String, baseColor: Color, isRecommended: Bool) -> AttributedString {
+    var attr = AttributedString(text)
+    attr.foregroundColor = baseColor
+    let ns = text as NSString
+    let full = NSRange(location: 0, length: ns.length)
+    // Highlight concrete metrics & numbers so eyes lock onto quantitative anchors in <0.3s
+    if let metricRe = try? NSRegularExpression(
+        pattern: #"(?i)\b\d+(?:\.\d+)?\s*(?:ms|s|x|k|m|gb|mb|tps|qps|rps|%|×|/\d+)?\b|\$\d+(?:\.\d+)?[kmb]?"#,
+        options: []
+    ) {
+        for match in metricRe.matches(in: text, options: [], range: full) {
+            if let range = Range(match.range, in: text),
+               let lower = AttributedString.Index(range.lowerBound, within: attr),
+               let upper = AttributedString.Index(range.upperBound, within: attr) {
+                attr[lower..<upper].foregroundColor = isRecommended ? SixEyesPalette.amber : SixEyesPalette.cyan
+                attr[lower..<upper].font = .system(size: isRecommended ? 17.5 : 15.5, weight: .bold)
+            }
+        }
+    }
+    // Style breathable slash pause markers subtly when present
+    var searchStart = text.startIndex
+    while let range = text.range(of: " / ", range: searchStart..<text.endIndex) {
+        if let lower = AttributedString.Index(range.lowerBound, within: attr),
+           let upper = AttributedString.Index(range.upperBound, within: attr) {
+            attr[lower..<upper].foregroundColor = SixEyesPalette.cyan.opacity(0.65)
+        }
+        searchStart = range.upperBound
+    }
+    return attr
+}
+
 struct StanceRowView: View {
     let badge: String
     let subtitle: String
@@ -423,9 +466,9 @@ struct StanceRowView: View {
                     }
                 }
 
-                Text(english)
+                let primaryColor: Color = isLatest ? (isRecommended ? SixEyesPalette.ice : .white.opacity(0.95)) : SixEyesPalette.softKo.opacity(0.84)
+                Text(teleprompterAttributedText(english, baseColor: primaryColor, isRecommended: isRecommended))
                     .font(.system(size: isRecommended ? 17.5 : 15.5, weight: isRecommended ? .semibold : .medium))
-                    .foregroundStyle(isLatest ? (isRecommended ? SixEyesPalette.ice : .white.opacity(0.95)) : SixEyesPalette.softKo.opacity(0.84))
                     .lineSpacing(3)
                     .multilineTextAlignment(.leading)
                     .fixedSize(horizontal: false, vertical: true)
@@ -487,6 +530,15 @@ struct AnswerCardView: View {
                         .padding(.vertical, 1.5)
                         .background(SixEyesPalette.violet.opacity(0.22), in: Capsule())
                         .overlay(Capsule().stroke(SixEyesPalette.violet.opacity(0.48), lineWidth: 0.7))
+                }
+
+                if card.nextHit {
+                    Text("⚡ 0ms NEXT-HIT")
+                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .foregroundStyle(SixEyesPalette.obsidian)
+                        .padding(.horizontal, 6.5)
+                        .padding(.vertical, 1.5)
+                        .background(SixEyesPalette.emerald, in: Capsule())
                 }
 
                 if let ms = card.latencyMs {
@@ -757,6 +809,24 @@ struct RikuganHUDView: View {
                     .padding(.vertical, 2)
                     .background(Color.white.opacity(0.06), in: Capsule())
 
+                    if store.visionActive {
+                        Text("VISION")
+                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .foregroundStyle(SixEyesPalette.violetSoft)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(SixEyesPalette.violet.opacity(0.22), in: Capsule())
+                    }
+
+                    if store.earTranslateActive {
+                        Text("EAR-KO")
+                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .foregroundStyle(SixEyesPalette.cyan)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(SixEyesPalette.cyan.opacity(0.18), in: Capsule())
+                    }
+
                     if store.bargeInLocked {
                         Text("SPEAKING · LOCKED")
                             .font(.system(size: 9.5, weight: .bold, design: .monospaced))
@@ -823,6 +893,22 @@ struct RikuganHUDView: View {
                 }
             }
             .frame(height: 26)
+
+            if !store.coachingBanner.isEmpty && !store.minimized {
+                HStack(spacing: 6) {
+                    Image(systemName: "timer")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundStyle(SixEyesPalette.obsidian)
+                    Text(store.coachingBanner)
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .foregroundStyle(SixEyesPalette.obsidian)
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(SixEyesPalette.amber, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            }
 
             if store.minimized {
                 EmptyView()

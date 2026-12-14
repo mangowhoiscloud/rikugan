@@ -163,6 +163,64 @@ pub fn is_confirmation_assist(s: &str) -> bool {
 pub fn is_candidate_qa_prompt(s: &str) -> bool {
     QA_PROMPT.is_match(s)
 }
+
+/// MOSS-Live 1.1 FDB / tau-Voice turn discipline:
+/// Detects mid-thought hesitation pauses or pure backchannels so the assistant
+/// waits for the speaker to finish instead of firing premature cards.
+pub fn is_thinking_pause_or_backchannel(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let pure_backchannel = re!(
+        r"(?i)^(?:uh+|um+|hmm+|mhm|mm-?hmm|uh-?huh|yeah|yep|yup|okay|ok|right|sure|gotcha|interesting|i\s+see|fair\s+enough|makes\s+sense|go\s+ahead|keep\s+going)[.,!?\s]*$"
+    );
+    if pure_backchannel.is_match(trimmed) {
+        return true;
+    }
+    let trailing_hesitation = re!(
+        r"(?i)(?:\b(?:uh+|um+|hmm+|let\s+me\s+think|one\s+second|hold\s+on|so\s+in\s+that|and\s+then|or\s+like)\s*(?:\.\.\.|,)?|\.\.\.)$"
+    );
+    trailing_hesitation.is_match(trimmed) && !trimmed.contains('?')
+}
+
+/// Multi-party panel turn discipline (MOSS-Live 1.1 / mu-Bench):
+/// Suppresses card generation when one interviewer explicitly hands the floor to another
+/// panelist (e.g., "Alex, do you want to jump in?" / "Over to you, Sarah").
+pub fn is_addressed_to_other_speaker(
+    text: &str,
+    active_speaker: &str,
+    known_panelists: &[String],
+) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let handoff = re!(
+        r"(?i)(?:^([A-Z][a-z]{2,18}),\s+(?:do\s+you|did\s+you|would\s+you|want\s+to|feel\s+free|go\s+ahead|anything\s+to\s+add)|(?:over\s+to\s+you|hand(?:ing)?\s+(?:it\s+)?over\s+to|pass(?:ing)?\s+(?:it\s+)?to),?\s+([A-Z][a-z]{2,18})\b)"
+    );
+    let Some(caps) = handoff.captures(trimmed) else {
+        return false;
+    };
+    let Some(addressed) = caps.get(1).or_else(|| caps.get(2)).map(|m| m.as_str()) else {
+        return false;
+    };
+    if addressed.eq_ignore_ascii_case("Candidate") || addressed.eq_ignore_ascii_case(active_speaker)
+    {
+        return false;
+    }
+    if known_panelists.is_empty() {
+        return !matches!(
+            addressed.to_ascii_lowercase().as_str(),
+            "so" | "well" | "now" | "hey" | "actually" | "honestly" | "great" | "okay"
+        );
+    }
+    known_panelists.iter().any(|p| {
+        p.to_ascii_lowercase()
+            .contains(&addressed.to_ascii_lowercase())
+    })
+}
+
 pub fn is_followup_or_clarification(s: &str) -> bool {
     !s.trim().is_empty()
         && (FOLLOWUP.is_match(s) || is_repeat_request(s) || s.split_whitespace().count() <= 4)

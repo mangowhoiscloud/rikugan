@@ -92,6 +92,7 @@ fn input<'a>(q: &'a str, h: &'a ContextHarvester, hot: &'a HotContext) -> Answer
         speaker: "Lead",
         context: h,
         force_card: false,
+        vision_jpeg: None,
     }
 }
 const Q: &str = "How did you prevent these runner bugs?";
@@ -515,5 +516,82 @@ async fn replay_two_turns_to_pinned_cards_feed_and_report() {
             .path()
             .join("meeting_report.md")
             .is_file()
+    );
+}
+
+#[tokio::test]
+async fn vision_jpeg_attaches_inline_image_to_answer_branches() {
+    let saw_image = Arc::new(AtomicUsize::new(0));
+    let seen = saw_image.clone();
+    let s = Server::start(move |r| {
+        let v: Value = r.body_json().unwrap();
+        if v["contents"][0]["parts"].as_array().is_some_and(|parts| {
+            parts
+                .iter()
+                .any(|p| p["inlineData"]["mimeType"] == "image/jpeg")
+        }) {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }
+        branch(r)
+    })
+    .await;
+    let mut eng = AnswerEngine::new(s.client, s.cfg.into()).unwrap();
+    let h = ContextHarvester::from_paths(&[]);
+    let hot = HotContext::default();
+    let jpeg = [0xffu8, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0xff, 0xd9];
+    let mut inp = input(Q, &h, &hot);
+    inp.vision_jpeg = Some(&jpeg);
+    let res = eng.commit_answer(inp, |_, _| {}, None).await.unwrap();
+    assert!(!res.parsed.say.is_empty());
+    // yes, no, ask, next all attach the JPEG while quick stays text-only for minimum latency
+    assert_eq!(saw_image.load(Ordering::SeqCst), 4);
+}
+
+#[test]
+fn v04_turn_discipline_next_hit_and_teleprompter_chunking() {
+    use crate::prompt_injector::{is_addressed_to_other_speaker, is_thinking_pause_or_backchannel};
+    use crate::protocol::format_teleprompter_chunks;
+
+    assert!(is_thinking_pause_or_backchannel("uh..."));
+    assert!(is_thinking_pause_or_backchannel("Let me think..."));
+    assert!(is_thinking_pause_or_backchannel("mm-hmm"));
+    assert!(!is_thinking_pause_or_backchannel(
+        "How would you design a payment retry queue?"
+    ));
+    assert!(!is_answerable_turn("So in that case, um..."));
+
+    let panel = vec!["Alex Chen".into(), "Sarah Kim".into()];
+    assert!(is_addressed_to_other_speaker(
+        "Alex, do you want to jump in on the backend side?",
+        "Sarah Kim",
+        &panel
+    ));
+    assert!(is_addressed_to_other_speaker(
+        "Over to you, Sarah for the system design round.",
+        "Alex Chen",
+        &panel
+    ));
+    assert!(!is_addressed_to_other_speaker(
+        "Can you walk me through your architecture?",
+        "Alex Chen",
+        &panel
+    ));
+
+    assert!(match_predicted_next_q(
+        "What happens if the downstream payment API times out mid-refund?",
+        "What if the downstream payment API times out during a refund?"
+    ));
+    assert!(!match_predicted_next_q(
+        "What happens if the downstream payment API times out mid-refund?",
+        "Tell me about your hobbies outside of work."
+    ));
+
+    let chunked = format_teleprompter_chunks(
+        "We isolated payment idempotency keys in deterministic code, so retries never double-charge customers during timeouts.",
+    );
+    assert!(chunked.contains(" / "));
+    assert_eq!(
+        chunked.replace(" / ", " "),
+        "We isolated payment idempotency keys in deterministic code, so retries never double-charge customers during timeouts."
     );
 }

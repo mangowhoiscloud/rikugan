@@ -24,6 +24,7 @@ import ScreenCaptureKit
 //   tag 4: warning/error UTF-8 message
 //   tag 5: status/ready UTF-8 message
 //   tag 6: telemetry UTF-8 message (e.g. "rms|-28.4|1")
+//   tag 7: opt-in --vision 0.5fps change-diff JPEG keyframe (<=1024px)
 
 private struct CaptureError: LocalizedError {
     let message: String
@@ -31,7 +32,7 @@ private struct CaptureError: LocalizedError {
     init(_ message: String) { self.message = message }
 }
 
-private final class DualAudioCapture: NSObject, SCStreamOutput, SCStreamDelegate {
+private final class DualAudioCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     private let ioQueue = DispatchQueue(label: "rikugan.audio.io", qos: .userInteractive)
     private let writeQueue = DispatchQueue(label: "rikugan.audio.write", qos: .userInteractive)
     private let controlQueue = DispatchQueue(label: "rikugan.audio.control", qos: .utility)
@@ -77,6 +78,11 @@ private final class DualAudioCapture: NSObject, SCStreamOutput, SCStreamDelegate
     private var watchedOutputDeviceID: AudioObjectID = kAudioObjectUnknown
     private var outputRateListenerBlock: AudioObjectPropertyListenerBlock?
     private var signalSources: [DispatchSourceSignal] = []
+
+    // Opt-in --vision 0.5fps ScreenCaptureKit change-diff keyframe timer
+    private var visionTimer: DispatchSourceTimer?
+    private var lastVisionThumb: [UInt8]? = nil
+    private var visionInFlight: Bool = false
 
     func emit(_ tag: UInt8, payload: Data) {
         var len = UInt32(payload.count).littleEndian
@@ -257,6 +263,8 @@ private final class DualAudioCapture: NSObject, SCStreamOutput, SCStreamDelegate
         micDebounceWork?.cancel()
         healthTimer?.cancel()
         healthTimer = nil
+        visionTimer?.cancel()
+        visionTimer = nil
         if watchedOutputDeviceID != kAudioObjectUnknown, let oldBlock = outputRateListenerBlock {
             var oldAddr = AudioObjectPropertyAddress(
                 mSelector: kAudioDevicePropertyNominalSampleRate,
@@ -778,6 +786,97 @@ private final class DualAudioCapture: NSObject, SCStreamOutput, SCStreamDelegate
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         emitWarning("SCStream stopped: \(error.localizedDescription)")
     }
+
+    // MARK: - Opt-In 0.5fps Change-Diff Vision Capture (--vision, tag 7 JPEG)
+
+    private func computeLumaThumb(_ cgImage: CGImage) -> [UInt8]? {
+        let w = 16
+        let h = 16
+        var pixels = [UInt8](repeating: 0, count: w * h)
+        let colorSpace = CGColorSpaceCreateDeviceGray()
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.none.rawValue
+        ) else { return nil }
+        ctx.interpolationQuality = .low
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return pixels
+    }
+
+    private func thumbDiffRatio(_ a: [UInt8], _ b: [UInt8]) -> Double {
+        guard a.count == b.count, !a.isEmpty else { return 1.0 }
+        var sum = 0
+        for idx in 0..<a.count {
+            sum += abs(Int(a[idx]) - Int(b[idx]))
+        }
+        return Double(sum) / (Double(a.count) * 255.0)
+    }
+
+    private func encodeScaledJpeg(_ cgImage: CGImage, maxWidth: Int = 1024) -> Data? {
+        let srcW = cgImage.width
+        let srcH = cgImage.height
+        guard srcW > 0, srcH > 0 else { return nil }
+        let scale = srcW > maxWidth ? Double(maxWidth) / Double(srcW) : 1.0
+        let dstW = max(1, Int(Double(srcW) * scale))
+        let dstH = max(1, Int(Double(srcH) * scale))
+
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: dstW,
+            height: dstH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        ctx.interpolationQuality = .medium
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: dstW, height: dstH))
+        guard let scaled = ctx.makeImage() else { return nil }
+        let rep = NSBitmapImageRep(cgImage: scaled)
+        return rep.representation(using: .jpeg, properties: [.compressionFactor: NSNumber(value: 0.65)])
+    }
+
+    func startVisionCapture() {
+        let timer = DispatchSource.makeTimerSource(queue: controlQueue)
+        timer.schedule(deadline: .now() + 1.0, repeating: 2.0)
+        timer.setEventHandler { [weak self] in
+            guard let self, !self.visionInFlight else { return }
+            self.visionInFlight = true
+            Task {
+                defer { self.controlQueue.async { self.visionInFlight = false } }
+                do {
+                    let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                    guard let display = content.displays.first else { return }
+                    let filter = SCContentFilter(display: display, excludingWindows: [])
+                    let cfg = SCStreamConfiguration()
+                    cfg.width = min(display.width, 1024)
+                    cfg.height = max(1, Int(Double(display.height) * Double(cfg.width) / Double(max(1, display.width))))
+                    cfg.showsCursor = false
+                    let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+                    if let thumb = self.computeLumaThumb(image) {
+                        if let prev = self.lastVisionThumb, self.thumbDiffRatio(prev, thumb) < 0.05 {
+                            return
+                        }
+                        self.lastVisionThumb = thumb
+                    }
+                    if let jpeg = self.encodeScaledJpeg(image, maxWidth: 1024), jpeg.count <= 500_000 {
+                        self.emit(7, payload: jpeg)
+                    }
+                } catch {
+                    self.emitWarning("Vision keyframe capture failed: \(error.localizedDescription)")
+                }
+            }
+        }
+        timer.resume()
+        self.visionTimer = timer
+        emitStatus("vision|enabled|0.5fps")
+    }
 }
 
 @main
@@ -789,6 +888,7 @@ struct RikuganAudioCLI {
         // Default hardware AEC off when running alongside Zoom (us.zoom.xos already owns VoiceProcessingIO;
         // enabling a second VoiceProcessingIO on Bluetooth headsets causes CoreAudio graph aborts).
         var enableAEC = false
+        var enableVision = false
         var checkPermissions = false
 
         var i = 1
@@ -805,6 +905,8 @@ struct RikuganAudioCLI {
                 enableAEC = true
             case "--no-aec":
                 enableAEC = false
+            case "--vision":
+                enableVision = true
             case "--permissions":
                 checkPermissions = true
             default:
@@ -858,6 +960,9 @@ struct RikuganAudioCLI {
                     capture.emitWarning("Mic capture initial start failed: \(error.localizedDescription); watchdog will keep retrying.")
                     capture.scheduleMicRestart(reason: "initial_retry", delay: 1.0)
                 }
+            }
+            if enableVision {
+                capture.startVisionCapture()
             }
             capture.installSignalHandlers()
             capture.installHardwareListenersAndWatchdog()

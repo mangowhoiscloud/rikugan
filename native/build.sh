@@ -53,7 +53,7 @@ build_app() {
   <key>CFBundleIdentifier</key><string>${bundle_id}</string>
   <key>CFBundleName</key><string>${name}</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.2.0</string>
+  <key>CFBundleShortVersionString</key><string>0.4.0</string>
   <key>LSUIElement</key><true/>
   <key>NSAudioCaptureUsageDescription</key><string>Rikugan captures Zoom or system speaker audio to display real-time Korean captions and interview answers.</string>
   <key>NSMicrophoneUsageDescription</key><string>Rikugan listens to your microphone with hardware echo cancellation to lock answer cards while you speak.</string>

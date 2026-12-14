@@ -129,6 +129,14 @@ pub struct HudUpdate {
     pub pull_mode: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub staged_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coaching_banner: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_hit: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vision_active: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ear_translate_active: Option<bool>,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct TurnLatencyRecord {
@@ -397,4 +405,38 @@ pub fn parse_speak_first(text: &str) -> ParsedAnswer {
         p.yes_ko = p.say_ko.clone()
     }
     p
+}
+
+/// Inserts subtle visual breath-group dividers (` / `) at clause boundaries on long spoken lines
+/// so the speaker can pace naturally without slurring. Preserves every original word verbatim.
+pub fn format_teleprompter_chunks(text: &str) -> String {
+    let clean = text.trim();
+    if clean.split_whitespace().count() <= 11 || clean.contains(" / ") {
+        return clean.to_owned();
+    }
+    let mut out = String::with_capacity(clean.len() + 12);
+    let mut words_since_break = 0usize;
+    let words: Vec<&str> = clean.split_whitespace().collect();
+    for (i, w) in words.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push_str(w);
+        words_since_break += 1;
+        let remaining = words.len().saturating_sub(i + 1);
+        let clause_end = w.ends_with(',') || w.ends_with(';') || w.ends_with('.');
+        let soft_conj = remaining >= 4
+            && words_since_break >= 6
+            && words.get(i + 1).is_some_and(|n| {
+                matches!(
+                    n.to_ascii_lowercase().as_str(),
+                    "so" | "and" | "but" | "which" | "because"
+                )
+            });
+        if remaining >= 3 && ((clause_end && words_since_break >= 4) || soft_conj) {
+            out.push_str(" /");
+            words_since_break = 0;
+        }
+    }
+    out
 }
